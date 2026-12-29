@@ -20,6 +20,10 @@ class Tile:
     offset: ac.u11
 
 
+def idle_tile() -> Tile:
+    return Tile()
+
+
 @ac.module
 def LocalFIFO():
     fifo = ac.queue[Tile](depth=2, ready_policy="local_occupancy")

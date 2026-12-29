@@ -24,25 +24,6 @@ def combine(a: BspRequest, b: BspRequest) -> BspRequest:
     )
 
 
-def combine3(a: BspRequest, b: BspRequest, c: BspRequest) -> BspRequest:
-    return combine(combine(a, b), c)
-
-
-def combine8(
-    a: BspRequest,
-    b: BspRequest,
-    c: BspRequest,
-    d: BspRequest,
-    e: BspRequest,
-    f: BspRequest,
-    g: BspRequest,
-    h: BspRequest,
-) -> BspRequest:
-    left = combine(combine(a, b), combine(c, d))
-    right = combine(combine(e, f), combine(g, h))
-    return combine(left, right)
-
-
 @ac.module
 def BspSync(request: BspRequest) -> ac.u8:
     start: ac.u8 = 0

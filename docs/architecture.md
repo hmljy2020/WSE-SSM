@@ -1,183 +1,117 @@
-# SSM 接入 WSE-Lite 的工程架构
+# WSE-SSM 双时钟架构与原生通信
 
-WSE-SSM 是一个独立的 Git superproject。它通过两个子模块固定 SuperScalarModel（SSM）和 pyCircuit 的版本。**SSM 执行核内指令，pyCircuit 建模核间通信，C++ 宿主按两个时钟域推进仿真。** 两侧的适配器都放在本工程内，上游源码保持原样。
+[构建和运行](../README.md) · [测试与已知问题](validation.md) · [补丁维护](../patches/ssm/README.md)
 
-## 1. 整体架构
+## 1. 系统边界
 
-下图以 40 核配置为例。每个核拥有独立的 SSM 适配器和 Port。所有节点连接到同一张 pyCircuit 网格。
+每个节点包含一颗 SSM 和一个 pyCircuit Node。所有节点共用 Core 时钟和相位。每个 Node 通过一对异步 FIFO 连接本地 Router。图中只展开一个节点，接收方向同样适用于其他节点。
 
-```text
-                WSE-SSM Superproject
-┌─────────────────────────────────────────────────────┐
-│       C++ System Simulator · ELF / PMU / Clock      │
-│                                                     │
-│   SSM Core 0       SSM Core 1          SSM Core 39  │
-│    (4 PE)           (4 PE)      ...     (4 PE)      │
-│       ↕                ↕                   ↕        │
-│   SSM Adapter      SSM Adapter         SSM Adapter  │
-│       ↕                ↕                   ↕        │
-│    Port 0           Port 1      ...     Port 39     │
-│ ──────┼────────────────┼───────────────────┼─── CDC │
-│       ↕                ↕                   ↕        │
-│   ┌─────────────────────────────────────────────┐   │
-│   │          pyCircuit Adapter · Fabric         │   │
-│   └────────────────────┬────────────────────────┘   │
-│                        ↕                            │
-│   ┌─────────────────────────────────────────────┐   │
-│   │       WSE-Lite Mesh · pyCircuit → C++       │   │
-│   │    Endpoint / Router / Link / FIFO / BSP    │   │
-│   └─────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph core["Core 域 · 1.65 GHz"]
+        ssm["SSM · ROB / Commit"] <-->|请求与应答| cu["CU · Command FIFO / SHA / SSA / Wait Table"]
+        cu <-->|提交与状态| dma["DMA · SQ / TX / RX"]
+        ssm <-->|H/V| hv["本地与远程地址分流"]
+        hv <-->|本地| arb["SRAM 仲裁与行控制"]
+        dma <-->|读源和写目标| arb
+        arb <-->|行读写| mem["pyCircuit SRAM · 100 MiB"]
+        arb -->|目标写入提交| cu
+        hv <-->|远程| ni["Network Interface"]
+        ni <-->|远端访存服务| arb
+        dma <--> ni
+        cu <--> bsp["BSP 同步树"]
+    end
+    subgraph cdc["C++ host · 每节点一个 NetworkBridge"]
+        tx["TX Async FIFO"]
+        rx["RX Async FIFO"]
+    end
+    subgraph noc["NoC 域 · 2 GHz"]
+        router["本地 Router"] <--> links["Link 与相邻 Router"]
+    end
+    ni --> tx --> router
+    router --> rx --> ni
 ```
 
-功能版使用 `gfrun_core`，时序版使用 `gfsim_core`。两者共用 [Port](../interfaces/port.hpp)、[Fabric](../model/adapters/pycircuit/fabric.cpp) 和网格模型。功能核的步数用于核对执行顺序。分析核周期和 PMU 时使用时序版，并先确认负载通过数值校验。
+- **同域路径**包括指令提交、事件寄存器、订阅与唤醒、H/V 本地请求及应答、DMA 读写 SRAM。BSP 首版沿用独立同步树，按 Core 拍归约和广播。所有本地路径均不收取 CDC 延迟。
+- **跨域路径**只传网络包。生产者 Push 经源端 TX 和目标端 RX 各跨域一次。远程 H/V 请求及其应答各走一次这样的路径。禁止跨域组合反馈 `ready` 或直接发送事件脉冲。
+- **第一阶段范围**为 Subscribe、Wait、WaitAny、WriteNotify 和 BSP。只做生产者显式 Push。沿用 H/V 的远程读写能力，CU 暂不引入 MCOPY.LD、Pull DMA、完整 GQM 或 MSGB。
+- **SSM 边界**为通用外部指令握手、线程 stall 和已有访存接口。通信资源、事件语义、分片和路由仲裁由 pyCircuit 维护。host 负责双时钟推进、异步 FIFO 建模和 SSM 回调适配。沿用 ROB Commit 安全点提交，Dispatch 不接 CU 的 `ready`，核内不增加投机通信队列。
 
-## 2. 单个节点内部
+## 2. 模块和构建
 
-一个节点对应一颗 SSM 核。图中启用了四个硬件线程，单线程配置也使用同一套接入接口。
+| 单时钟顶层 | 5×8 满配实例数 | 状态和实现 |
+| --- | ---: | --- |
+| [NodeDUT](../model/wse/node.py) | 40 | Core 域。实例化 [CU](../model/wse/cu.py)，连接 H/V、[SRAM 仲裁与阵列](../model/wse/sram.py)、[DMA](../model/wse/dma.py)、[NI](../model/wse/ni.py) 和 BSP 端口 |
+| [MeshDUT](../model/wse/network.py) | 1 | NoC 域。实例化 [Router 与 Link](../model/wse/router.py)，封装各节点的注入和弹出端口 |
+| [BspDUT](../model/wse/bsp.py) | 1 | Core 域。八个槽按参与掩码归约，寄存后广播释放。当前所有活动节点参加所有槽 |
 
-```text
-           ┌────────────────────────────────────┐
-           │         SuperScalarNPU Core        │
-           │       PE0    PE1    PE2    PE3     │
-           │  Scalar / Vector / Cube / TLSU     │
-           └─────────────────┬──────────────────┘
-                             ↕
-                  SSM Adapter · SocEndpoint
-                ┌────────────┼──────────────┐
-                ↕            ↕              ↕
-  1.65 GHz     PV           H/V          Command
-                │            ↕              ↕
-  ──────────────┼─────── TX/RX FIFO ── Cmd/Reply ── CDC
-                │            ↕              ↕
-  2.00 GHz      │      Fabric · pyCircuit Adapter
-                │                   ↕
-                │       ┌───────────┴─────────────────────┐
-                │       │            Endpoint             │
-                │       │   SHA / SSA / BSP port          │
-                │       │                                 │
-                │       │             TX FIFO ──┐         │
-                │       │                       ↓         │
-                │       │   SRAM Ctrl ← RX FIFO ← Router ─┼─↔ N/S/E/W
-                │       └───────┬─────────────────────────┘
-                │               ↓ row grant
-                └─────↔ Local SRAM (100 MiB)
-```
+[拓扑生成器](../scripts/topology.py)产生 Mesh 接线和 BSP 归约树。[CMake](../cmake/CMakeLists.txt)声明各顶层的源文件和依赖，[编译脚本](../scripts/compile.py)分别运行 compile、link 和 emit。输出在 `build/rtl/{node,mesh-*,barrier-*}/` 下的 `gfir/` 和 `cpp/`。两个网格共用同一种 Node。未挂核的 Router 继续转发网络包。
 
-| 路径 | 用途 | 接入方式 |
-| --- | --- | --- |
-| PV | 装载 ELF、本地功能访问 | 通过 `soc_intf` 直接读写本节点 SRAM |
-| H/V | 时序访存 | 两条通道各有跨域请求和应答 FIFO。本地请求交给行控制器，远程请求与应答经过网格 |
-| Command | Send、Subscribe、Wait、WaitAny、BSP | 功能版通过 PV MMIO 提交，时序版通过 ACRC1 服务提交。每核最多一条未完成命令 |
+[ELF 和 PV 读写](../model/adapters/pycircuit/node.cpp)绑定到 Node 内同步 Memory 的真实字节。[绑定脚本](../scripts/bindings.py)在构建目录的 C++ bundle 上增加 `pv_rows()`，绑定依赖当前 pyCircuit 生成布局。升级编译器时需要复核绑定。PV 在 Node 求值之外执行，无需额外走时钟。SSM 的 Work/Xfer 先于当拍 Node，PV 先看到此前提交的内容。时序 H/V 和 DMA 经过 SRAM 仲裁。双时钟模式下没有第二份 host SRAM。
 
-**以一次 Send 为例**，发送端适配器从本地 SRAM 取出数据，Endpoint 将 Tile 注入路由器。发送端此时即可收到完成应答。目标端按行写回，最后一行提交时 SHA 更新计数器，达到订阅目标后通知 SSA，接收核的 Wait 才能完成。ACRC1 服务只传递命令和完成值，跨核数据经过网格。
+## 3. 通用指令握手
 
-每个 Port 持有一份 SRAM 字节数组，pyCircuit 决定目标端的行授权和通知时序。缓存可见性由 SSM 负责。Wait 保证目标 SRAM 已写回，已缓存地址的再次读取仍有[已知限制](validation.md)。
+SSM 侧的标记识别、发射限制、冲刷、退休握手和结果写回都在[外部指令补丁](../patches/ssm/0001-external-channel.patch)中。补丁定义通用的 `ExternalChannel`，WSE 操作号和寄存器语义由 [CommandChannel](../model/adapters/ssm/channel.hpp) 解释。[隔离构建](../scripts/native_ssm.py)只在本地临时克隆上应用补丁，核对文件清单和修改前后 Git 对象 ID，再生成 `build/ssm-src`。详见[补丁维护说明](../patches/ssm/README.md)。
 
-## 3. 多核拓扑
+[实验汇编器](../scripts/asm/native.py)用独立块内四条 `ADDI r1,rs,imm` 承载外部指令，rs 依次取 r2…r5。立即数为 `0x600 | flags | op`，位 8 表示四 PE 协同，位 7 请求应答，位 6 限制后续发射，位 5 要求 release，低四位为操作码。该编码在实验模式中保留，载体仍计入 SSM 退休指令数，r1 为临时寄存器。它尚未采用最终 WSE 机器码。通信不调用 socket 或运行接收轮询循环，退出仍走原有 ACRC。
 
-工程保留了 [3×3](../generated/mesh_3x3/fabric.py) 和 [5×8](../generated/mesh_5x8/fabric.py) 两张展开的网格。下图中每个编号代表一个节点，每条线代表两个方向独立的链路。完整配置为 40 核、160 个硬件线程。
+| op | 模式 | r2、r3、r4、r5 的输入 | 完成条件 |
+| --- | --- | --- | --- |
+| 6 Subscribe | POST | Counter、累计目标、SPR | 命令入队且资源已预留 |
+| 7 Wait | REQ + 发射屏障 | SPR | 消费事件，将 SPR 号写回 r2 |
+| 8 WaitAny | REQ + 发射屏障 | 非零 SPR 掩码 | 消费就绪集合中编号最小的一项并返回编号 |
+| 9 WriteNotify | REQ + release | 源、目标、节点及 Counter、形状 | 分配后返回 TransID，资源不足返回 64 位全 1 |
+| 12 BSP | REQ + 发射屏障 | Slot | 到齐释放，返回 0 |
 
-```text
-  00 ── 01 ── 02 ── 03 ── 04 ── 05 ── 06 ── 07
-  │     │     │     │     │     │     │     │
-  08 ── 09 ── 10 ── 11 ── 12 ── 13 ── 14 ── 15
-  │     │     │     │     │     │     │     │
-  16 ── 17 ── 18 ── 19 ── 20 ── 21 ── 22 ── 23
-  │     │     │     │     │     │     │     │
-  24 ── 25 ── 26 ── 27 ── 28 ── 29 ── 30 ── 31
-  │     │     │     │     │     │     │     │
-  32 ── 33 ── 34 ── 35 ── 36 ── 37 ── 38 ── 39
-```
+WriteNotify 的前两个操作数各用低 32 位表示本地字节地址，高 32 位表示相应行步长。r4 的低 8 位为目的节点，位 9…8 为 Counter。r5 的低 32 位为每行字节数，高 32 位为行数减一。总有效载荷为 1 B 至 128 KiB。[SoC 适配器](../model/adapters/ssm/channel.hpp)检查范围并转换成 CU 字段。无效编码、越界、重复占用 SPR 等是模拟器协议错误，尚无架构异常返回。
 
-[Router](../model/wse/router.py) 采用 XY 路由。例如从 09 到 27，依次经过 09 → 10 → 11 → 19 → 27。每条单向链路每个 NoC 周期传输 64 B，在 2 GHz 下理论带宽为 128 GB/s。每个节点有独立的 SHA、SSA 和 SRAM 行控制器。网格级 BSP 同步单元汇总各节点的到达状态，再广播释放信号。
+### 从分配到退休
 
-## 4. 双时钟与并行调度
+1. 标量分配阶段按线程和 ROB 块记录标记，保存重命名后的源操作数引用。冲刷撤销标记。Wait、WaitAny 和 BSP 限制同线程年轻块和标量指令发射。WriteNotify 保留年轻访存和依赖 r2 的消费者，允许独立计算。Subscribe 无发射屏障。
+2. 最老的不可回滚块在 Work 请求退休。只有到达此处的标记能在 Commit 送出，反压时保持载荷和块位置。release 利用现有 SSM 写缓冲排空和缓存写穿。阻塞期间所有核继续 Work/Xfer。
+3. 每核共享一个请求口和一个应答口。请求包含 op、2 位 tid、8 位 tag、是否需应答和四个 64 位操作数。核锁存一次请求，适配器向 Node 保持请求直至接收，下一 Core 沿向核确认。POST 随后可退休。REQ 只提交一次，等待匹配 tid、tag 的 64 位结果。写回使用标记块 r2 对应的物理寄存器，并通过 IEX 的数据转发接口更新已捕获该源的队列项。确认和下一次提交分拍进行。
+4. 每线程最多一条已提交未应答的 REQ。线程间轮转选择，允许跨线程乱序完成。显式协同块要求各 PE 到达同一 PC 和模式，由线程 0 提交一次并广播结果。独立指令使用各自的 Tag。Tag 在同线程完成前不会复用。DMA 在途数独立于指令在途数。
 
-[时钟模型](../model/system/clock.hpp) 使用整数 tick。默认时间基准为 66 GHz，每 tick 约 15.15 ps，核周期为 40 tick，NoC 周期为 33 tick。每经过 1320 tick，核和 NoC 分别走过 33 和 40 个周期。
+## 4. CU、事件和传输
 
-```text
-            next edge = min(core, NoC)
-                         │
-                 Core edge due?
-                   │ yes     │ no
-                   ↓         │
-            publish replies  │
-                   ↓         │
-         parallel Core Work  │
-                   ↓         │
-             barrier / check │
-                   ↓         │
-         parallel Core Xfer  │
-                   ↓         │
-           collect commands  │
-                   └────┬────┘
-                        ↓
-                 NoC edge due?
-                   │ yes     │ no
-                   ↓         │
-             Fabric.step()   │
-              main thread    │
-                   └────┬────┘
-                        ↓
-              advance / drain check
-```
+[命令接口](../model/wse/command.py)统一传递操作号、线程、标签和参数。Subscribe 是唯一的 POST。其他操作都经 CU 应答 FIFO 返回结果。应答口和 NI 发送口独立反压。
 
-[系统调度器](../model/system/simulator.cpp) 在两域同沿时先推进核，再推进 NoC。默认两级同步，跨域消息最早在发布之后的第二个目标域上升沿可见。同沿发布的消息不能在该沿被另一侧消费。
+- 命令 FIFO 和应答 FIFO 各 4 项。Subscribe 在握手时预留 SPR 和正在登记的 Counter，有序出队后写入目标。每核 4 个 SPR 和 4 个 32 位累计 Counter。重复使用 SPR 前必须消费原事件。数据先到时注册直接检查累计值，同拍到达时使用更新后的计数。
+- Wait Table 每线程一项。Wait 和 BSP 出队入表后释放命令槽。每个 Core 沿轮查一个线程，命中且应答 FIFO 有空间时，消费一次事件并写入应答，优先于本拍命令出队。应答反压期间保留状态。BSP 使用按槽释放位，同一节点每个槽每轮只提交一次。
+- DMA SQ 深度 8。发送侧用 32 位 TransID 的低 3 位索引在途槽，完整编号校验 ACK。下一槽尚忙或 SQ 满时原生 Send 返回全 1，软件只重试这种提交失败，既不分配编号也不发布分片。
+- 读源按行和列递增，单个网络 Tile 最多 1024 B。Push 包的 offset 与 enables 的位 8…2 组成分片号，位 0 标记末片，位 1 保留。接收端按源节点和事务槽统计写完的分片。末片给出总数，全部提交后才发一次 Arrival 和一个 kind 5 ACK。允许末片先写完，依赖可靠、无重复传输。发送端收到 ACK 后回收槽位。
+- **源区生命周期**　原生返回 TransID 仅代表受理。程序须保留源区到 DMA 读完，当前没有单独的本地完成查询指令。接收端的 Wait 以目标 SRAM 写入为准，不负责使 SSM 已缓存的旧副本失效。
 
-[CorePool](../model/system/scheduler.hpp) 将每颗核固定分配给一个宿主线程。所有活动核完成 Work 并通过检查后才进入 Xfer。主线程负责推进整张网格。参数 `--jobs` 控制宿主线程数，`--four-pe` 控制每核的硬件线程配置。
+### 沿一条 65 B Push 读代码
 
-## 5. 工程目录
+运行 `python3 scripts/test.py --roundtrip`，查看 `build/results/latency-2/roundtrip-65/noc.log`。下表取默认频率下第一程的实测 tick。源核为 0，目标核为 1，每个 Core 周期有 40 tick。
 
-```text
-WSE-SSM/
-├── external/                    Git 子模块
-│   ├── SuperScalarModel/
-│   └── pyCircuit/
-├── interfaces/                  共享事务和网格接口
-│   ├── port.hpp
-│   └── fabric.hpp
-├── model/
-│   ├── system/                  时钟、并行调度与仿真入口
-│   │   ├── clock.hpp
-│   │   ├── scheduler.hpp
-│   │   └── simulator.cpp
-│   ├── adapters/
-│   │   ├── ssm/                 原生核、soc_intf 与命令服务
-│   │   └── pycircuit/           驱动生成的网格并处理行授权
-│   └── wse/                     pyCircuit 硬件组件
-│       ├── endpoint.py
-│       ├── isa.py
-│       ├── router.py
-│       ├── sram.py
-│       ├── sha.py
-│       ├── ssa.py
-│       └── bsp.py
-├── generated/                   展开的网格源码与 C++ 端口绑定
-│   ├── mesh_3x3/
-│   └── mesh_5x8/
-├── workloads/                   可直接运行的 ELF
-├── scripts/                     指令编码、生成与验证脚本
-├── tests/                       独立接口测试与原生核复现
-└── docs/                        架构、协议与验证记录
-```
+| tick | 日志 | 状态由谁推进 |
+| ---: | --- | --- |
+| 1640 → 1680 | 核 1 `accept=6` → `issue=6` | CU 先预留 SPR，再登记订阅。POST 到此无需应答 |
+| 3880 → 3920 | 核 1 `accept=7` → `issue=7` | Wait 进入线程 0 的等待项，命令 FIFO 可以继续出队 |
+| 7120 → 7200 | 核 0 `issue=9` → `complete=9 result=0` → `resume=9` | DMA 分配 TransID 0，CU 返回编号，SSM 接收结果 |
+| 7320 → 7640 | `tx` → `inject` → `eject` → `rx` | 两端 Bridge 和 Mesh 传输该分片 |
+| 7680 → 7760 | 核 1 `write` 4 B、61 B → `arrival=0` | SRAM 跨行写入，RxEngine 确认事务 0 的分片已全部提交，向 CU 送一次通知 |
+| 7840 → 7920 | 核 1 `wake` → `complete=7 result=2` → `resume=7` | CU 消费 SPR 2，经应答 FIFO 返回，SSM 接收结果 |
+| 8120 | 核 0 `ack=0` | SQ 回收事务 0 的在途槽 |
 
-## 6. 上游提供原生 WSE 接口后的迁移
+由此可以分别定位源核取得编号、目标核解除等待、源端回收槽位三个时刻。
 
-```text
-          Current                     Proposed
-      MMIO / ACRC1                Native WSE API
-            │                            │
-       SSM Adapter                 SSM Adapter
-            └─────────────┬──────────────┘
-                          ↓
-                   Port / CDC
-                          ↕
-                  Fabric / Endpoint
-                          ↕
-                    WSE-Lite Mesh
-```
+## 5. 数据通路与时钟
 
-先对照上游的命令、完成和访存顺序语义，确认能否直接映射到现有 Port。若语义兼容，主要改动集中在 [SSM 适配器](../model/adapters/ssm/) 和[负载控制序列](../scripts/asm/control.py)。复用现有网格、时钟和数值参考，用同一组跨行往返及四 PE 交换验证新旧入口。控制指令与轮询成本会变化，应重新测量性能。
+每节点 `ac.sync_mem` 共 102400 行，每行 1024 B，即 100 MiB。H/V 每条通道单次 1 至 256 B，入口预留返回容量。每个 Core 沿从 H、V、网络接收和 DMA 读源中轮转选择可服务的请求。单个事务依次经历选择、行访问、同步读捕获（仅读取）和完成。跨行逐段执行，写掩码按字节处理。控制器未做每拍接收一整行的流水化。双时钟的 `--latency` 按 Core 周期设置 H/V 入口延迟。
 
-[构建与运行](../README.md) · [接口与时间语义](protocol.md) · [验证记录](validation.md)
+本地地址和指向本节点的全局地址直接进入 SRAM。远程 H/V 沿用 GlobalBase 和 Window，RREQ、WDAT 和 RDAT、WRSP 都经过 Mesh。TX 队列 4 项，返回队列 8 项，按包轮转。TX 无空位时远程请求让出仲裁，网络请求在开始服务前检查返回空间。RX 与 TX 之间仍共享物理路由资源，尚无独立虚通道或全网无死锁证明。
+
+[NetworkBridge](../model/system/network_bridge.hpp)每节点维护 TX、RX 两个有界 FIFO。默认各 4 项，两级同步。写端握手占槽后，数据从严格晚于写入时刻的第 S 个读域沿起可见。读走后，信用从严格晚于读出时刻的第 S 个写域沿起可复用。Core 1.65 GHz 和 NoC 2 GHz 对应 40 和 33 tick，零相位时 TX 在 tick 0 写入，最早 tick 66 读走，tick 120 归还槽位。每方向 Link 按 64 B/NoC 拍序列化，1 KiB 每跳占 16 拍。Bridge 不重复收取序列化时间。
+
+## 6. Host 调度、排空与调试
+
+[Simulator](../model/system/simulator.cpp)使用[整数时钟](../model/system/clock.hpp)。每个 Core 沿由[线程池](../model/system/scheduler.hpp)先完成所有活动核的 Work，再执行 Xfer。随后[双域驱动](../model/adapters/pycircuit/fabric.cpp)冻结 Bridge 两端沿前状态。只在相应上升沿推进 Node 和 BSP 或 Mesh，最后统一提交读写意图。相同 tick 的数据和信用不能直通。BSP 使用已寄存的到达和释放信号。pyCircuit 由主线程驱动，`--jobs` 控制 SSM 并行度。
+
+[SSM 回调适配器](../model/adapters/ssm/soc_endpoint.hpp)保留每拍 H/V 请求限制、入口延迟、容量和在途事务匹配。[Node 绑定](../model/adapters/pycircuit/node.cpp)在回调与引脚之间转换数据，按 DUT 给出的端口授权和应答推进队列。SRAM 选路、发送完成、DMA ACK、订阅计数和唤醒都由 pyCircuit 决定。`Fabric::observeCore` 和 `observeMesh` 单独记录握手与统计，估算出的链路占用不参与时序控制。
+
+所有核停机后继续运行至 H/V 和应答、CU、DMA、Mesh、FIFO 与在途信用排空。就绪和已预留的 SPR 掩码单列。超时输出 PC、时刻、发送与接收占用、待唤醒线程、DMA 槽和 BSP 等状态。双域宿主支持 `--core-hz`、`--noc-hz`、`--core-phase`、`--noc-phase`、`--bridge-depth`、`--stages`。相位以 tick 计，`--depth` 单独设置 H/V 容量。测试脚本指定 `--check-serial` 时对照运行还会加 `--mesh-first`，交换同沿时两个域的求值次序。
+
+通信日志使用统一 tick。泳道图中的 Wait 从 CU 接受到 wake，Response 从 wake 到 CU 应答，并单独展示 SSM 消费应答的时刻。Mesh 展示注入到弹出的时长，含排队。链路占用在 `summary.json` 汇总。图中的空白区间无法推断核内计算状态。CDC 模型描述离散时钟沿和信用同步，不模拟亚稳态。

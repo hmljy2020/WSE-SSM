@@ -3,24 +3,25 @@
 from random import Random
 from struct import pack
 
-from .control import Mmio, Register
+from .native import collective, Register
 from .blockisa import (
+    finish,
     ND_TO_N8,
     SEND,
     SRC,
     SUBSCRIBE,
     WAIT,
-    add,
     addi,
     block,
     elf,
     load_constant,
     lwi,
     setc_ne,
-    slli,
     swi,
     tadd,
     thread_id,
+    per_pe,
+    rendezvous,
     tload,
     tmatmul,
     tstore,
@@ -36,42 +37,18 @@ RIGHT = LEFT + 16384
 SUM = RIGHT + 16384
 
 
-def per_pe(rd, base, shift):
-    # r14 is THREAD_ID. A PE owns 64 KiB of weights and 4 KiB of output.
-    return [*load_constant(rd, base), slli(15, 14, shift), add(rd, rd, 15)]
-
-
-def leader(code):
-    # Other PEs branch over the node's single MMIO command stream.
-    return block(setc_ne(14, 0), branch=12 + len(code)) + code
-
-
-def wait_word(offset, value):
-    return block(lwi(5, 7, offset), addi(4, 0, value), setc_ne(5, 4), branch=0)
-
-
-def rendezvous(offset):
-    # r16 = SRC + 4 * THREAD_ID. Each PE publishes to a distinct word.
-    code = block(addi(5, 14, 1), swi(5, 16, offset))
-    for pe in range(4):
-        code += wait_word(offset + 4 * pe, pe + 1)
-    return code
-
-
 def release(offset):
     return block(addi(4, 0, 1), swi(4, 7, offset))
 
 
-def receive(children, backend):
+def receive(children, large):
     code = b""
     for child in range(children):
-        code += backend.command(
-            SUBSCRIBE, counter=child + 1, target=1 if backend.large else 16, spr=2
+        code += collective(
+            SUBSCRIBE, counter=child + 1, target=1 if large else 16, spr=2
         )
-        code += backend.command(WAIT, spr=2)
-    if backend.lockstep:
-        return code + release(ARRIVED)
-    return leader(code + release(ARRIVED)) + wait_word(ARRIVED, 1)
+        code += collective(WAIT, spr=2)
+    return code + release(ARRIVED)
 
 
 def reduce_tiles(children):
@@ -85,22 +62,22 @@ def reduce_tiles(children):
     return code + tstore(10, cols=64, four_pe=True)
 
 
-def send(source, backend):
+def send(source, large):
     # One 16 KiB descriptor or sixteen 1 KiB descriptors cover the same panels.
     code = block(
         lwi(4, 7),
-        backend.peer(),  # PEER
+        addi(19, 4, 0),  # PEER
         lwi(4, 7, 4),
-        backend.counter(),  # COUNTER
+        addi(20, 4, 0),  # COUNTER
         lwi(12, 7, 8),  # destination
         *load_constant(11, source),
-        addi(4, 0, 1024),
-        backend.length(),
         addi(13, 0, 0),
-        addi(18, 0, 1 if backend.large else 16),
+        addi(18, 0, 1 if large else 16),
     )
     loop = len(code)
-    code += backend.command(SEND, src=Register(11), dst=Register(12))
+    code += collective(
+        SEND, src=Register(11), dst=Register(12), length=16384 if large else 1024
+    )
     code += block(
         addi(11, 11, 1024),
         addi(12, 12, 1024),
@@ -108,15 +85,12 @@ def send(source, backend):
         setc_ne(13, 18),
         branch=loop - len(code),
     )
-    if backend.lockstep:
-        return code + release(SENT)
-    return leader(code + release(SENT)) + wait_word(SENT, 1)
+    return code + release(SENT)
 
 
-def kernel(children, root, backend):
+def kernel(children, root, large):
     code = thread_id(14)
     code += block(
-        *load_constant(6, backend.base),
         *load_constant(7, SRC),
         *per_pe(16, SRC, 2),
         *load_constant(8, X),
@@ -131,14 +105,14 @@ def kernel(children, root, backend):
     code += tmatmul(8, 128, 128, four_pe=True)
     code += tstore(10, cube=True, rows=8, cols=128, four_pe=True)
     if children:
-        code += receive(children, backend) + reduce_tiles(children)
+        code += receive(children, large) + reduce_tiles(children)
     code += rendezvous(READY)
     if not root:
-        code += send(SUM if children else PARTIAL, backend)
-    return code + backend.finish()
+        code += send(SUM if children else PARTIAL, large)
+    return code + finish()
 
 
-def images(count=40, backend=Mmio):
+def images(count=40, *, large=False):
     rng = Random(1017)
 
     def matrix(rows, cols):
@@ -156,5 +130,5 @@ def images(count=40, backend=Mmio):
         data += matrix(8, 128)
         data += b"".join(matrix(128, 128) for _ in range(4))
         data += b"\xa5" * (4 * 16384 + 4096)
-        result.append(elf(kernel(children, i == 0, backend), data))
+        result.append(elf(kernel(children, i == 0, large), data))
     return result

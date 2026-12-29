@@ -8,10 +8,10 @@ namespace wse::router {
 struct Tile;
 }
 
-namespace split {
+namespace dut {
 using Packet = wse::router::Tile;
 
-// Pin encodings from wse.ni and wse.bank. The DUT owns the grants.
+// Pin encodings from wse.ni and wse.sram. The DUT owns the grants.
 enum PacketKind : unsigned { Push, Read, Write, Data, WriteAck, DmaAck };
 enum Grant : unsigned { Idle, H, V, Rx, Dma };
 
@@ -45,4 +45,4 @@ struct BspModel {
 std::unique_ptr<NodeModel> makeNode();
 std::unique_ptr<BspModel> makeBsp();
 std::unique_ptr<MeshModel> makeMesh();
-} // namespace split
+} // namespace dut

@@ -15,7 +15,7 @@ struct Config {
   unsigned stages = 2, depth = 8, bridgeDepth = 4, latency = 1, jobs = 1;
   uint64_t limit = 100000;
   bool meshFirst = false;
-  bool fourPe = false, service = false, native = false;
+  bool fourPe = false;
 };
 
 // The integer time base is lcm(coreHz,nocHz). Phase is measured in ticks.
@@ -27,7 +27,8 @@ struct Clock {
   explicit Clock(const Config &c)
       : corePhase(c.corePhase), nocPhase(c.nocPhase),
         tick(std::min(corePhase, nocPhase)) {
-    require(c.coreHz && c.nocHz && c.limit && c.depth && c.latency && c.stages,
+    require(c.coreHz && c.nocHz && c.limit && c.depth && c.bridgeDepth &&
+                c.latency && c.stages,
             "invalid clock or queue configuration");
     const auto d = std::gcd(c.coreHz, c.nocHz);
     corePeriod = c.nocHz / d;

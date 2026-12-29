@@ -1,118 +1,24 @@
 #pragma once
-#include "interfaces/port.hpp"
-#include "service.hpp"
+#include "channel.hpp"
 #include "soc_intf.h"
 #include <cstring>
 #include <sstream>
 
-#ifdef WSE_NATIVE
-#include "channel.hpp"
+// The two SSM interfaces share one Port. PV touches the DUT storage directly.
+// Timed H/V operations use lane credits and match replies by transaction ID.
 struct SocEndpoint final : soc_intf, CommandChannel {
-#else
-struct SocEndpoint final : soc_intf {
-#endif
-  Port &p;
-  Service service;
-  static constexpr uint64_t MMIO = 0x10000000, FINISH = 0x10009000;
-  enum Reg {
-    Src,
-    Dst,
-    Peer,
-    Length,
-    Counter,
-    Target,
-    Spr,
-    Cmd,
-    Busy,
-    Result,
-    Mask,
-    Slot
-  };
-  std::array<uint32_t, Slot + 1> reg{};
-  uint32_t finisher = 0;
-  unsigned finishes = 0;
-  uint64_t mmioReads = 0, mmioWrites = 0;
+  explicit SocEndpoint(Port &port) : CommandChannel(port) {}
 
-#ifdef WSE_NATIVE
-  explicit SocEndpoint(Port &port) : CommandChannel(port), p(port) {}
-#else
-  explicit SocEndpoint(Port &port) : p(port) {}
-#endif
-  void submit(uint32_t v) {
-    Command cmd{v,           reg[Src],     reg[Dst],    reg[Peer],
-                reg[Length], reg[Counter], reg[Target], reg[Spr],
-                reg[Mask],   reg[Slot]};
-    if (v == Send)
-      cmd.mode = ReplyMode::Transmit;
-    p.issue(cmd);
-    reg[Busy] = 1;
-  }
-  void collect() {
-    if (service.collect(reg))
-      submit(reg[Cmd]);
-  }
-  void publish() {
-    if (p.cfg.native || !p.completion || p.clock.cores < p.completionDue)
-      return;
-#ifdef WSE_SPLIT
-    // The synchronous device reply from the previous edge is now visible.
-    require(p.cmd && p.submitted && p.cmd->op == p.completion->op,
-            "unexpected doorbell response");
-    p.cmd.reset();
-    p.submitted = false;
-#endif
-    reg[Result] = p.completion->result;
-    reg[Busy] = 0;
-    if (service.enabled())
-      service.respond(reg[Result]);
-    p.completion.reset();
-    auto duration = p.clock.tick - p.submitTick;
-    if (reg[Cmd] == Wait || reg[Cmd] == WaitAny)
-      p.waitTicks += duration;
-    if (reg[Cmd] == Bsp)
-      p.bspTicks += duration;
-  }
   bool pv_read(void *bytes, uint64_t addr, uint32_t n) override {
-    if (addr < SRAM && n <= SRAM - addr)
-      p.read(bytes, addr, n);
-    else if (addr == FINISH && n == 4)
-      std::memcpy(bytes, &finisher, n);
-    else if (addr >= MMIO && addr <= MMIO + Slot * 8 && !(addr % 8) && n == 4) {
-      std::memcpy(bytes, &reg[(addr - MMIO) / 8], n);
-      ++mmioReads;
-    } else
+    if (addr >= SRAM || n > SRAM - addr)
       return false;
+    p.read(bytes, addr, n);
     return true;
   }
   bool pv_write(const void *bytes, uint64_t addr, uint32_t n) override {
-    if (addr < SRAM && n <= SRAM - addr) {
-      p.write(bytes, addr, n);
-      return true;
-    }
-    if (n != 4)
+    if (addr >= SRAM || n > SRAM - addr)
       return false;
-    uint32_t v;
-    std::memcpy(&v, bytes, 4);
-    if (addr == FINISH) {
-      if (v != 0x5555) {
-        std::ostringstream s;
-        s << "bad finisher on core " << p.id << " status 0x" << std::hex << v;
-        throw std::runtime_error(s.str());
-      }
-      ++finishes;
-      finisher = v;
-      return true;
-    }
-    if (addr < MMIO || addr > MMIO + Slot * 8 || addr % 8)
-      return false;
-    auto i = (addr - MMIO) / 8;
-    if (i == Busy || i == Result)
-      return false;
-    require(!reg[Busy], "MMIO descriptor modified before completion");
-    if (i == Cmd)
-      submit(v);
-    reg[i] = v;
-    ++mmioWrites;
+    p.write(bytes, addr, n);
     return true;
   }
   uint64_t get_base_addr(uint32_t) override { return 0; }
@@ -157,7 +63,7 @@ struct SocEndpoint final : soc_intf {
     }
     auto &l = p.hv[m.port_id];
     require(p.live.emplace(t.txn, t).second, "duplicate live transaction");
-    l.tx.push(p.requestEdge(), t);
+    l.tx.push(p.clock.cores + p.cfg.latency - 1, t);
     ++l.reserved;
     l.lastSend = p.clock.cores;
     return t.txn;
@@ -183,7 +89,7 @@ struct SocEndpoint final : soc_intf {
     m->addr = t.address;
     m->is_read = t.read;
     p.latencyTicks += p.clock.tick - t.issued;
-    l.rx.pop(p.responseCredit());
+    l.rx.pop(p.clock.cores);
     --l.reserved;
     require(p.live.erase(m->txn_id) == 1, "duplicate reply");
     ++p.replies;

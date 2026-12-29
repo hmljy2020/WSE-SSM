@@ -2,7 +2,7 @@
 
 # ruff: noqa: F823, F841 -- pyCircuit rules update captured registers.
 import pycircuit as ac
-from wse.command import Command, Work, Response, TRANSMIT, reply
+from wse.command import Command, Work
 from wse.router import Tile
 
 
@@ -60,7 +60,6 @@ def SubmissionQueue():
 class Fragment:
     src: ac.u27
     packet: Tile
-    completion: Response
 
 
 @ac.module
@@ -98,8 +97,6 @@ def TxEngine(sq: SubmissionQueue):
             enables=marks | (high << 2),
             offset=seq[0:11],
         )
-        completion = Response(op=0, tid=0, tag=0, result=0)
-        zero: ac.u64 = 0
         src = cmd.src + src_delta + advance
         seq = seq + 1
         if end:
@@ -112,13 +109,11 @@ def TxEngine(sq: SubmissionQueue):
         if last:
             consumed = sq.pop()
             assert consumed.txn == work.txn, "descriptor changed"
-            if cmd.mode == TRANSMIT:
-                completion = reply(cmd, zero)
             src_delta = 0
             dst_delta = 0
             seq = 0
             row = 0
-        return Fragment(src=src, packet=packet, completion=completion)
+        return Fragment(src=src, packet=packet)
 
 
 @ac.module

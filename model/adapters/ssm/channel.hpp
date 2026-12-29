@@ -4,13 +4,16 @@
 
 // WSE ABI translation only. The external port is defined by the SSM patch.
 class CommandChannel : public ExternalChannel {
+protected:
   Port &p;
 
 public:
   explicit CommandChannel(Port &port) : p(port) {}
-  bool enabled() const override { return p.cfg.native; }
+  bool enabled() const override { return true; }
 
   bool offer(const ExternalRequest &r) override {
+    require(r.tid < p.externalStart.size() && r.tag <= UINT8_MAX,
+            "invalid external tag");
     if (p.cmd) {
       require(p.cmd->tid == r.tid && p.cmd->tag == r.tag,
               "external request changed during stall");
@@ -29,7 +32,6 @@ private:
   Command decode(const ExternalRequest &r) const {
     const auto *a = r.args;
     Command c{};
-    c.mode = r.reply ? ReplyMode::Execute : ReplyMode::Posted;
     c.op = r.op;
     c.tid = r.tid;
     c.tag = r.tag;

@@ -1,7 +1,8 @@
 #include "drive.hpp"
 #include "interfaces/fabric.hpp"
 #include <bit>
-namespace split {
+#include <cstring>
+namespace dut {
 namespace {
 Packet packet(const Transaction *m) {
   Packet t{};
@@ -30,7 +31,6 @@ wse::command::Command encode(const Command &c) {
   return {Bits<4>(c.op),
           Bits<2>(c.tid),
           Bits<8>(c.tag),
-          Bits<2>(static_cast<unsigned>(c.mode)),
           Bits<27>(c.src),
           Bits<27>(c.dst),
           Bits<3>(c.peer % Fabric::columns()),
@@ -166,4 +166,4 @@ public:
 };
 } // namespace
 std::unique_ptr<NodeModel> makeNode() { return std::make_unique<Compute>(); }
-} // namespace split
+} // namespace dut

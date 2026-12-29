@@ -23,35 +23,33 @@ from asm.blockisa import (
     swi,
     thread_id,
 )
-from asm.native import Native
+from asm.native import command, instruction
+from asm.blockisa import finish
 
-out = Path(os.environ.get("WSE_BUILD", root / "build")) / "native"
+out = Path(os.environ.get("WSE_BUILD", root / "build"))
 folder = out / "threads"
 folder.mkdir(exist_ok=True)
 image = folder / "threads.elf"
 # Each PE consumes its own already-ready event. A taken branch squashes a
 # would-be wait for a never-signalled slot before the valid markers.
-skip = Native.command(WAIT, spr=3)
+skip = command(WAIT, spr=3)
 code = (
     thread_id(14)
     + block(addi(8, 0, 1))
     + block(setc_ne(8, 0), branch=12 + len(skip))
     + skip
 )
-code += block(addi(2, 14, 0), addi(3, 0, 0), addi(4, 14, 0)) + Native.instruction(
-    SUBSCRIBE
-)
-code += block(addi(2, 14, 0)) + Native.instruction(WAIT)
+code += block(addi(2, 14, 0), addi(3, 0, 0), addi(4, 14, 0)) + instruction(SUBSCRIBE)
+code += block(addi(2, 14, 0)) + instruction(WAIT)
 code += block(*load_constant(7, SRC), slli(15, 14, 2), add(7, 7, 15), swi(2, 7))
-image.write_bytes(elf(code + Native.finish(), b"\xff" * 16))
+image.write_bytes(elf(code + finish(), b"\xff" * 16))
 reference = None
 for i, (freq, phase) in enumerate([(2000000000, 0), (1650000000, 0), (1000000000, 4)]):
     prefix = folder / f"dump-{i}-"
     log = folder / f"trace-{i}"
     result = run(
         [
-            out / "bin/wse-split-3x3-timing",
-            "--native",
+            out / "bin/wse-3x3",
             "--four-pe",
             "--nodes",
             "1",

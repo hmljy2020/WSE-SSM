@@ -8,24 +8,18 @@ from struct import pack, unpack, unpack_from
 from subprocess import run
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD = Path(environ.get("WSE_BUILD", ROOT / "build"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from asm import blockisa as isa  # noqa: E402
+from asm import blockisa as isa, ffn  # noqa: E402
 
 X, UP, OUTPUT = 0x20400, 0x20800, 0x21000
 TILE = 16 * 16 * 4
 
 
 def inputs():
-    """Extract only the two contiguous operand tiles from the saved ELF64."""
-    raw = (ROOT / "workloads/ffn-9/core0.elf").read_bytes()
-    (phoff,) = unpack_from("<Q", raw, 32)
-    stride, count = unpack_from("<HH", raw, 54)
-    for i in range(count):
-        kind, _, offset, addr, _, size = unpack_from("<II4Q", raw, phoff + i * stride)
-        if kind == 1 and addr <= X and UP + TILE <= addr + size:
-            base = offset + X - addr
-            return raw[base : base + 2 * TILE]
-    raise ValueError("FFN input tiles not found")
+    """Use the same operand bytes as node zero of the 3x3 FFN."""
+    data = isa.initial_data(ffn.images(3, 3)[0])
+    return data[X - isa.SRC : UP + TILE - isa.SRC]
 
 
 def program():
@@ -55,10 +49,8 @@ def reference(data):
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--runner", type=Path, default=ROOT / "build/bin/wse-native-matmul"
-    )
-    parser.add_argument("--output", type=Path, default=ROOT / "build/native-matmul")
+    parser.add_argument("--runner", type=Path, default=BUILD / "bin/wse-native-matmul")
+    parser.add_argument("--output", type=Path, default=BUILD / "native-matmul")
     args = parser.parse_args()
     folder = args.output
     folder.mkdir(parents=True, exist_ok=True)

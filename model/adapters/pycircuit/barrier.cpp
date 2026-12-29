@@ -1,6 +1,6 @@
 #include "drive.hpp"
 #include "ports.hpp"
-namespace split {
+namespace dut {
 class Tree final : public BspModel {
   barrier_dut dut;
 
@@ -21,4 +21,4 @@ public:
   }
 };
 std::unique_ptr<BspModel> makeBsp() { return std::make_unique<Tree>(); }
-} // namespace split
+} // namespace dut

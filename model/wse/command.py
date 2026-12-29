@@ -2,18 +2,12 @@
 
 import pycircuit as ac
 
-# Command completion point. Wait and BSP always complete on wakeup.
-EXECUTE = 0
-POSTED = 1
-TRANSMIT = 2
-
 
 @ac.struct
 class Command:
     op: ac.u4
     tid: ac.u2
     tag: ac.u8
-    mode: ac.u2
     src: ac.u27
     dst: ac.u27
     x: ac.u3

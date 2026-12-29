@@ -1,4 +1,4 @@
-"""Render split NoC logs as self-contained HTML and Perfetto trace events."""
+"""Render NoC logs as self-contained HTML and Perfetto trace events."""
 
 from collections import defaultdict, deque
 from html import escape
@@ -53,7 +53,10 @@ def intervals(path):
             yield i, 0, "Command", start, t, f"{OPS[v]} · T{tid} tag {token}"
         elif k == "wake":
             fifo["wake", i].append(t)
-        elif k == "complete" and v in (7, 8, 12):
+        elif k == "complete":
+            fifo["rsp", key].append(t)
+            if v == 9:
+                continue
             wake = fifo["wake", i].popleft()
             name = f"{OPS[v]} · T{thread} tag {tag}"
             yield i, 1, "BSP" if v == 12 else "Wait", active.pop(key), wake, name
@@ -92,10 +95,8 @@ def intervals(path):
             yield i, 4 if k == "arrival" else 2, (
                 "Arrival" if k == "arrival" else "ACK"
             ), t, t, f"ID {v}"
-        if k == "complete":
-            fifo["rsp", key].append(t)
     waiting = any(k[0] != "write" for k in active)
-    if blocked or waiting or any(q for k, q in fifo.items() if k[0] != "rsp"):
+    if blocked or waiting or any(fifo.values()):
         raise ValueError(f"incomplete communication trace in {path}")
 
 
@@ -148,10 +149,8 @@ def render(folder, stats):
         dumps(dict(traceEvents=events, displayTimeUnit="ns"))
     )
     case = folder.parent if folder.name == "serial" else folder
-    modes = {"single": "Native", "large": "Native 16 KiB", "split": "Split"}
-    mode = modes.get(case.parent.parent.name, "Split")
-    title = escape(f"{mode} / {case.name} · {stats['backend']}")
-    unit = "Core cycle" if stats["backend"] == "gfsim_core" else "Functional step"
+    title = escape(f"{case.name} · {stats['backend']}")
+    unit = "Core cycle"
     data = dict(
         period=period, end=stats["ticks"], tracks=tracks, rows=rows, colors=STAGES
     )

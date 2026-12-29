@@ -5,7 +5,7 @@
 #include <thread>
 #include <vector>
 
-// One owner per core, including its MMIO registers and H/V queues. The main
+// One owner per core, including its command port and H/V queues. The main
 // thread runs lane zero and is the only thread that advances the mesh.
 class CorePool {
   std::deque<Node> &nodes;
@@ -24,7 +24,7 @@ class CorePool {
   bool execute(unsigned lane) noexcept {
     try {
       for (unsigned i = lane; i < nodes.size(); i += jobs) {
-        auto &core = *nodes[i].core;
+        auto &core = nodes[i].core;
         if (core.done())
           continue;
         core.work();
@@ -45,12 +45,12 @@ class CorePool {
     try {
       for (unsigned i = lane; i < nodes.size(); i += jobs) {
         auto &n = nodes[i];
-        if (n.core->done())
+        if (n.core.done())
           continue;
-        if (n.core->xfer() == CORE_EVENT::ERROR)
-          throw std::runtime_error(n.core->last_error());
-        if (n.core->done())
-          require(!n.core->last_event().code, "core halted with failure");
+        if (n.core.xfer() == CORE_EVENT::ERROR)
+          throw std::runtime_error(n.core.last_error());
+        if (n.core.done())
+          require(!n.core.last_event().code, "core halted with failure");
         else
           active = true;
       }
@@ -97,7 +97,7 @@ public:
   void step() {
     sync(); // Publish the previous NoC step and this cycle's memory replies.
     execute(0);
-    sync(); // All core state and MMIO commands are now visible to the host.
+    sync(); // All core state and external requests are now visible to the host.
     for (const auto &error : errors)
       if (error)
         std::rethrow_exception(error);

@@ -1,126 +1,66 @@
 # WSE-SSM
 
-[接入架构图](docs/architecture.md) · [接口与时间语义](docs/protocol.md) · [双时钟架构与原生通信](docs/native-communication.md) · [验证记录](docs/validation.md) · [堆叠 SRAM 研究提案](docs/stacked-sram-latency-and-sl2.md)
+[架构与协议](docs/architecture.md) · [回归与已知问题](docs/validation.md) · [SSM 补丁](patches/ssm/README.md)
 
-独立的多核联合仿真工程。每个节点运行一颗原生 SuperScalarModel 核，pyCircuit 生成路由器、链路、写回行控制、通知和 BSP。默认核频率 1.65 GHz，NoC 频率 2 GHz。可选 3×3 和 5×8 网格，节点支持 1 或 4 个硬件线程。
+每个节点运行一个 gfsim 时序核和一个 pyCircuit Node。SSM 在 ROB 退休点通过原生指令接口提交命令。CU、DMA、SRAM 和 BSP 运行在 Core 域，Router 和 Link 运行在 NoC 域。支持 3×3 和 5×8 网格。
 
-**当前可用范围**　功能版可校验 40 核 FFN 和 40 核 × 4 PE 的 KV 投影。时序版可校验跨行往返和四 PE 数据交换。原生时序核的矩阵乘、已预热接收区的再次读取仍有可复现的数值差异。
+跨行往返和多核四 PE 交换有完整校验。**时序核的矩阵乘和热收件区读取仍有已知偏差**，相关负载会在数值比较时返回非零退出码。
 
-## GFSIM 泳道图
+## 构建和测试
 
-[下载 KV 投影和 9 核 FFN 的交互式泳道图、Perfetto 文件和追踪包](https://github.com/hmljy2020/WSE-SSM/releases/tag/gfsim-traces-20261229)。HTML 文件可下载后在本地浏览器打开，无需编译模型。
-
-| 负载 | 核周期 | NoC 周期 | 跨核数据 |
-| --- | ---: | ---: | ---: |
-| [40 核 DeepSeek KV 投影](docs/swimlanes/ds-kv-5x8.png) · [根核各线程](docs/swimlanes/ds-kv-core0.png) | 16,733 | 20,282 | 624 KiB |
-| [40 核 FFN，交错流水](docs/swimlanes/ffn-40.png) | 3,562 | 4,317 | 440 KiB |
-| [9 核 FFN，原版](docs/swimlanes/ffn-pipeline.png) | 1,894 | 2,295 | 36 KiB |
-
-**数值校验范围**　以上时序运行均完成通信，数值校验均未通过。泳道图用于诊断，包含通信控制和轮询开销。原生 SSM 矩阵乘偏差的复现方法见[已知问题](docs/validation.md#保留的失败诊断)。
-
-![5×8 Mesh 上的 KV 投影与树形归约](docs/swimlanes/ds-kv-5x8.png)
-
-### FFN 计算与通信重叠
-
-在 5×8 Mesh 上，40 核处理 16 个 token，执行 FP32 两层 FFN（16 → 640 → 16，ReLU），先按行归约 7 轮，再按列归约 4 轮。各方案均传送 440 个 1 KiB 包。
-
-**交错流水版用了 3,562 个核周期，比原版减少 26.5%。** 无屏障对照用了 3,560 个周期，快 2 拍。交错排布使 168 个包（38.2%）与接收端运算重叠，但没有进一步缩短总时间。
-
-| 40 核 ELF 调度 | 核周期 | NoC 周期 | 与接收端运算重叠的包数 |
-| --- | ---: | ---: | ---: |
-| 原版，每轮 BSP | 4,845 | 5,872 | 0 |
-| 展开归约、取消逐轮 BSP，各核同序 | **3,560** | **4,314** | 0 |
-| 首列和首行提前订阅 | 3,573 | 4,330 | 67 |
-| 首列和首行在加载后订阅 | 3,562 | 4,317 | 62 |
-| 交错提前订阅 | 3,573 | 4,330 | 90 |
-| 交错流水，加载后订阅 | 3,562 | 4,317 | **168** |
-
-重叠按包统计。从发送端注入到目标 SRAM 写入的区间内，只要接收核的 Cube MAD 或 Vector FMA 有活动，就计入一次。例如，核 0 接收核 7 发来的第 2 轮数据时，完成了第 1 轮向量加法的全部 8 个 FMA 活动周期。
-
-![40 核 FFN 交错流水，展示各核的计算、接收和重叠区间，并放大核 0 的第 2 轮收包](docs/swimlanes/ffn-40.png)
-
-在 3×3 Mesh 上，9 核 FFN（16 → 144 → 16）原版用时 1,894 个核周期。无屏障同序版与加载后订阅版均为 1,534 个周期，分别有 0 和 9 个包重叠。提前订阅版为 1,544 个周期，36 个包中有 12 个重叠。
-
-两种规模的功能版均通过独立数值校验。时序版各调度的逐核 SRAM 快照与各自原版一致，核 0 的首个数值偏差仍在 `0x21002`。仓库随附原版 ELF，表中的其他调度使用实验生成的 ELF。完成构建后，可用以下命令复现原版时序基线。当前固定版本会在数值比较时返回非零退出码。
+需要 Linux 小端主机、Git、CMake 3.25+、Ninja、Python 3.11+、支持 C++20 的工具链，以及同一套 LLVM 和 MLIR 22.1.8 开发环境。两个子模块都需要读取权限。参见 [pyCircuit 安装说明](external/pyCircuit/docs/getting-started/installation.md)。
 
 ```bash
-python3 scripts/test.py --timing --ffn --mesh-5x8 --jobs 16
-python3 scripts/test.py --timing --ffn --jobs 4
-```
-
-## 构建
-
-完整构建需要 [LinxISA/SuperScalarModel](https://github.com/LinxISA/SuperScalarModel) 私有仓库的读取权限。主仓库可公开克隆，未获得子模块权限时仍可查看文档和泳道图、运行 `python3 scripts/generate.py --check` 校验 ELF。
-
-从本仓库根目录执行。依赖 Linux 小端主机、Git、Bash、CMake 3.25+、Ninja、Python 3.11+、C++20 和带 MLIR 的 LLVM 22.1.8 开发环境。LLVM 与 MLIR 使用同一套安装，按 [pyCircuit 安装说明](external/pyCircuit/docs/getting-started/installation.md)准备依赖。确认 C++ 标准库支持 `std::barrier` 和 `std::jthread`。
-
-```bash
-git submodule update --init
-cmake -S . -B build -G Ninja -DWSE_JOBS=16 \
-  -DLLVM_DIR="$LLVM_DIR" -DMLIR_DIR="$MLIR_DIR"
-cmake --build build
-ctest --test-dir build --output-on-failure -j2
-```
-
-`LLVM_DIR`、`MLIR_DIR` 分别指向含 LLVMConfig.cmake、MLIRConfig.cmake 的目录。如果本地 LLVM 需要单独指定 zstd，可另传 `-Dzstd_LIBRARY=/path/to/libzstd.a`。本机工作目录的 `source build/env.sh` 可恢复已验证的编译环境，路径配置仅供本机使用。自定义构建目录时给 Python 测试设置对应的绝对路径 `WSE_BUILD`。
-
-构建先从固定的子模块编译 SDK，再分别链接两个网格并生成行为级 C++，最后在独立构建目录中编译原生 SSM 及宿主。检查 `build/noc-*/gfir` 和 `build/noc-*/cpp` 可以追溯每个生成物。SSM 的源码和构建文件保持上游原样。
-
-## 运行与校验
-
-仅运行可信 ELF。时序版的 SSM 允许客体调用宿主系统调用。下列命令调用已保存的 ELF，无需运行生成脚本。
-
-```bash
-python3 scripts/test.py --ffn --jobs 4 --check-serial
-python3 scripts/test.py --mesh-5x8 --jobs 16 --check-serial
-python3 scripts/test.py --kv --jobs 20 --check-serial
-python3 scripts/test.py --timing --exchange 40 --jobs 20 --check-serial
-```
-
-`--jobs` 只选择宿主仿真线程数。硬件线程数由负载选择，KV 与 exchange 都启用四 PE。串行对照会重跑相同 ELF，比较数据段快照、NoC 事件、周期及模型计数器。数值校验另外用独立参考计算检查。功能版的核步数只适合检查执行顺序。
-
-测试输出在 `build/<case>/` 或 `build/timing-<latency>/<case>/`。其中 `noc.log` 为独立网络事件流，`events.log` 保留 SSM 原始输出，`ram*.bin` 是各核数据段，`summary.json` 保存模型统计，`host.json` 记录墙钟时间及峰值内存。时序版还保存原生 PMU。统计文件在数值比较前写出，请以测试退出码判断成功。FFN 与 KV 只有在所有节点校验通过后才发布 `output.csv`。
-
-## 双时钟与原生通信
-
-默认构建同时提供基线和 `--split`。双时钟模式将 SSM、CU、BSP 和每核 100 MiB SRAM 放在 Core 域，Mesh 在 NoC 域。两侧均用单时钟 pyCircuit 顶层，host 模拟有界异步 FIFO。原生模式通过[独立 SSM 补丁](patches/ssm/README.md)接入实验性外部指令，使用 ROB 退休握手和按线程发射限制。补丁只应用于隔离构建。详见[原版 Endpoint 对照、接口与调度](docs/native-communication.md)。
-
-在上面的构建目录中启用原生模式后，可运行以下检查。
-
-```bash
-cmake -S . -B build -DWSE_CORE_INTERFACE=native
+git submodule update --init --recursive
+cmake -S . -B build -G Ninja -DWSE_JOBS=8
 cmake --build build
 ctest --test-dir build --output-on-failure
-python3 scripts/test.py --split --kv -j20 --check-serial
-python3 scripts/test.py --split --timing --exchange 40 -j20 --check-serial
-python3 scripts/test.py --native --exchange 40 -j20 --check-serial
 ```
 
-`--native` 自动选择双时钟 gfsim 并生成实验 ELF。以下时序负载用于诊断，当前严格数值校验会返回非零。
+如果 CMake 无法自动找到 LLVM、MLIR 或 zstd，可在配置时传入 `-DLLVM_DIR=...`、`-DMLIR_DIR=...` 和 `-Dzstd_LIBRARY=...`。构建过程将[通用外部指令补丁](patches/ssm/0001-external-channel.patch)应用到隔离副本，保留上游工作树。使用其他构建目录时，将 `WSE_BUILD` 设为该目录的绝对路径。
+
+## 运行
 
 ```bash
-python3 scripts/test.py --native --ffn --mesh-5x8 -j20
-python3 scripts/test.py --split --timing --kv -j20
-python3 scripts/test.py --native --kv -j20
-python3 scripts/test.py --native --kv --large -j20
+python3 scripts/test.py --roundtrip --check-serial
+python3 scripts/test.py --exchange 40 -j20 --check-serial
+
+# 以下为诊断用例，当前会报告数值差异
+python3 scripts/test.py --ffn
+python3 scripts/test.py --ffn --mesh-5x8 -j20
+python3 scripts/test.py --ring
+python3 scripts/test.py --kv -j20
+python3 scripts/test.py --kv --large -j20
+python3 scripts/test.py --warm-inbox
+python3 tests/matmul.py
 ```
 
-双时钟结果在 `build/split/{functional,timing-2}/<case>/`，原生结果在 `build/native/{single,large}/timing-2/<case>/`。打开 `swimlanes.html` 可离线查看通信泳道，`swimlanes.json` 可导入 Perfetto。以大描述符为例，`python3 scripts/swimlanes.py build/native/large/timing-2/kv-40` 可直接从已有日志重新生成。图中区间含排队时间，空白处不表示核空闲。输出文件与测试状态的关系见[验证记录](docs/validation.md)。
+省略负载参数时运行 65 B 和 1024 B 往返。`--exchange` 可选 2、9、40 核。FFN 和 Ring 默认 9 核，`--mesh-5x8` 选择 40 核。KV 固定用 40 核，`--large` 将每条归约边的 16 次 1 KiB 发送合为一个 16 KiB 描述符。`-j` 设置模拟核的宿主线程数，`--check-serial` 额外用单线程交换同沿时钟的求值次序，比较 SRAM、统计和通信日志。
 
-同一负载在双时钟 syscall 和原生模式下运行后，执行 `python3 scripts/compare_communication.py exchange-40` 可逐核比较 SRAM 数据段，并生成 `build/communication.html` 和 `build/communication.json`。可一次指定多个负载，KV 还需要大描述符结果。若存在旧版时序结果也会一并比较。
+[运行脚本](scripts/runner.py)按需生成 ELF。默认 H/V 入口延迟为 2 个 Core 周期，结果写到 `build/results/latency-2/<case>/`。例如 40 核交换的结果目录是 `build/results/latency-2/exchange-40/`。
 
-## 目录与升级
-
-| 路径 | 职责 |
+| 文件 | 用途 |
 | --- | --- |
-| [external](.gitmodules) | 两个固定提交的 Git 子模块。用 `git submodule status` 查看版本 |
-| [interfaces](interfaces/) | 宿主请求、应答、跨时钟队列及网格接口 |
-| [model/system](model/system/) | 时钟、并行调度、运行和退出 |
-| [model/adapters](model/adapters/) | SSM 原生接口和 pyCircuit C++ 端口的适配 |
-| [model/wse](model/wse/) | pyCircuit 组件，基于 [WSE-Lite](external/pyCircuit/designs/wse/wse-lite/) 扩展 |
-| [generated](generated/) | 已展开的两个网格 Python 源文件和 C++ 端口绑定 |
-| [workloads](workloads/README.md) | 功能、时序和诊断用的 391 份 ELF |
-| [scripts](scripts/) | 手写指令编码、网格与 ELF 生成、运行、结果校验和 PMU 解析 |
-| [tests](tests/) | 独立双时钟、H/V 和原生单核矩阵乘复现 |
+| `elf/core*.elf` | 每个节点的程序和输入 |
+| `events.log`、`core_*_pmu.log`、`noc.log` | 运行记录、核计数器、逐事件通信轨迹 |
+| `summary.json`、`host.json` | 模拟统计和宿主开销 |
+| `swimlanes.html`、`swimlanes.json` | 离线泳道图和 Perfetto 轨迹 |
+| `ram*.bin` | 逐核 SRAM 数据段 |
+| `output.csv` | 仅在 FFN 或 KV 全量数值校验通过后生成 |
 
-上游补齐通信指令后，优先替换 [SSM 适配层](model/adapters/ssm/) 和 [guest 控制序列](scripts/asm/control.py)。保留 Port 事务、时钟、网格和参考计算，先让新旧控制入口跑通同一组往返与四 PE 交换，再更新 gitlink。构建接入点在 [cmake](cmake/)。模型衍生自 PTO-ISA pyCircuit，保留 [BSD 3-Clause 许可](LICENSE)。子模块遵循各自的许可。
+可直接回放已生成的 ELF，也可从日志重新生成泳道图。
+
+```bash
+case_dir=build/results/latency-2/exchange-40
+build/bin/wse-5x8 --four-pe --jobs 20 --latency 2 --trace build/replay.log "$case_dir"/elf/core*.elf
+python3 scripts/swimlanes.py "$case_dir"
+```
+
+## 代码入口
+
+- [NodeDUT](model/wse/node.py) 连接各 pyCircuit 模块，先读 [CU](model/wse/cu.py)、[DMA](model/wse/dma.py) 和 [SRAM](model/wse/sram.py) 可以跟踪一次 Push。
+- [SSM 适配器](model/adapters/ssm/channel.hpp) 解释寄存器参数，[访存接口](model/adapters/ssm/soc_endpoint.hpp) 对接 PV 和 H/V。
+- [仿真主循环](model/system/simulator.cpp) 推进时钟和各核，[Fabric](model/adapters/pycircuit/fabric.cpp) 调度两个域，[NetworkBridge](model/system/network_bridge.hpp) 模拟跨域 FIFO。
+- [指令生成](scripts/asm/native.py)、[数值参考](scripts/reference.py)、[PMU 核对](scripts/metrics.py) 和 [泳道图](scripts/swimlanes.py) 各自独立。
+
+简化前的模型、工作负载和历史实验可在提交 `6b92b91` 中查阅。

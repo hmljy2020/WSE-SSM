@@ -10,9 +10,10 @@ from subprocess import run
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "scripts"))
 from asm.blockisa import BSP, SEND, SRC, SUBSCRIBE, WAIT, block, elf, load_constant, swi
-from asm.native import Native
+from asm.native import command
+from asm.blockisa import finish
 
-out = Path(os.environ.get("WSE_BUILD", root / "build")) / "native"
+out = Path(os.environ.get("WSE_BUILD", root / "build"))
 folder = out / "pressure"
 folder.mkdir(exist_ok=True)
 width = 8192
@@ -21,22 +22,17 @@ payload = bytes((i * 43 + i // width + 1) % 256 for i in range(size))
 producer = b""
 for i in range(9):
     offset = SRC + width * i
-    producer += Native.command(
-        SEND, src=offset, dst=offset, peer=1, length=width, counter=0
-    )
+    producer += command(SEND, src=offset, dst=offset, peer=1, length=width, counter=0)
 producer += block(*load_constant(7, SRC + size), swi(2, 7))
-consumer = Native.command(SUBSCRIBE, counter=0, target=9, spr=0) + Native.command(
-    WAIT, spr=0
-)
-finish = Native.command(BSP, slot=0) + Native.finish()
+consumer = command(SUBSCRIBE, counter=0, target=9, spr=0) + command(WAIT, spr=0)
+finish = command(BSP, slot=0) + finish()
 paths = [folder / "send.elf", folder / "receive.elf"]
 paths[0].write_bytes(elf(producer + finish, payload + bytes(4)))
 paths[1].write_bytes(elf(consumer + finish, bytes(size + 4)))
 log = folder / "noc.log"
 result = run(
     [
-        out / "bin/wse-split-3x3-timing",
-        "--native",
+        out / "bin/wse-3x3",
         "--nodes",
         "2",
         "--bridge-depth",

@@ -12,14 +12,12 @@ def SSA():
     one: ac.u4 = 1
 
     # One outstanding request per SPR makes a single phase bit sufficient.
-    # Core advances the request phase only if it needs a future notification.
     @ac.method
-    def Reserve(index: ac.u2, already_ready: ac.u1) -> None:
+    def Reserve(index: ac.u2) -> None:
         assert ~reserved[index], "SPR in use"
         bit = one << index
         reserved = reserved | bit
-        if ~already_ready:
-            requested = requested ^ bit
+        requested = requested ^ bit
 
     @ac.method
     def Notify(index: ac.u2) -> None:

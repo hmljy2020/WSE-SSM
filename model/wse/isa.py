@@ -2,8 +2,6 @@
 
 import pycircuit as ac
 
-ROUTE = 1
-LOCAL = 2
 SUBSCRIBE = 6
 WAIT = 7
 WAIT_ANY = 8

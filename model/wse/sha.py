@@ -11,21 +11,8 @@ class Subscription:
     spr: ac.u2
 
 
-@ac.struct
-class SubscribeRequest:
-    enabled: ac.u1
-    counter: ac.u2
-    slot: Subscription
-
-
-def no_bypass() -> SubscribeRequest:
-    # The queued CU calls notify and Subscribe in one serial rule. Only
-    # the baseline's independent rules require an explicit same-edge bypass.
-    return SubscribeRequest()
-
-
 @ac.module
-def SHA(sub: SubscribeRequest, ssa: SSA) -> ac.table[4, ac.u32]:
+def SHA(ssa: SSA):
     counts: ac.table[4, ac.u32] = 0
     slots: ac.table[4, Subscription] = Subscription()
 
@@ -44,10 +31,7 @@ def SHA(sub: SubscribeRequest, ssa: SSA) -> ac.table[4, ac.u32]:
     def notify(c: ac.u2) -> None:
         assert counts[c] != 0xFFFFFFFF, "counter overflow"
         counts[c] = counts[c] + 1
-        # A simultaneous Subscribe is visible to the final write.
-        slot = sub.slot if sub.enabled & (sub.counter == c) else slots[c]
+        slot = slots[c]
         # Counts advance by one, so each target is crossed exactly once.
         if counts[c] == slot.target:
             ssa.Notify(slot.spr)
-
-    return counts

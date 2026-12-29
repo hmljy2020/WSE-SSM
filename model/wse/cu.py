@@ -5,8 +5,8 @@ import pycircuit as ac
 from wse.isa import SUBSCRIBE, WAIT, WAIT_ANY, BSP, WRITE_NOTIFY
 from wse.bsp import slot_bit
 from wse.ssa import SSA
-from wse.sha import SHA, Subscription, no_bypass
-from wse.command import Command, Response, EXECUTE, POSTED, TRANSMIT, reply
+from wse.sha import SHA, Subscription
+from wse.command import Command, Response, reply
 from wse.dma import SubmissionQueue
 
 
@@ -37,7 +37,7 @@ def CU(cmd: Command, start: ac.u8, sq: SubmissionQueue) -> Control:
     responses = ac.queue[Response](depth=4, ready_policy="local_occupancy")
     arrivals = ac.queue[ac.u2](depth=4, ready_policy="local_occupancy")
     ssa = SSA()
-    sha, counts = SHA(no_bypass(), ssa)
+    sha = SHA(ssa)
     registering: ac.u4 = 0
 
     # One waiter per thread. Removing it from the command FIFO allows
@@ -70,13 +70,9 @@ def CU(cmd: Command, start: ac.u8, sq: SubmissionQueue) -> Control:
             accepted = accepted & ~registering[cmd.counter]
             if accepted:
                 assert sha.CanSubscribe(cmd.counter), "counter armed"
-                ssa.Reserve(cmd.spr, 0)
+                ssa.Reserve(cmd.spr)
                 registering = registering | (one << cmd.counter)
         if accepted:
-            assert (cmd.mode != POSTED) | (cmd.op == SUBSCRIBE), "invalid POST"
-            assert (cmd.mode != TRANSMIT) | (
-                cmd.op == WRITE_NOTIFY
-            ), "invalid TX completion"
             commands.push(cmd)
 
         # Notifications precede the wait lookup and Subscribe in the same
@@ -98,7 +94,6 @@ def CU(cmd: Command, start: ac.u8, sq: SubmissionQueue) -> Control:
 
         # Wake and ordinary issue share one response write port.
         issue: ac.u4 = 0
-        zero: ac.u64 = 0
         if wake:
             value: ac.u64 = 0
             if barrier:
@@ -109,35 +104,29 @@ def CU(cmd: Command, start: ac.u8, sq: SubmissionQueue) -> Control:
             responses.push(Response(op=w.op, tag=w.tag, tid=rr, result=value))
             pending = pending & ~(one << rr)
         elif commands.valid & responses.ready:
-            head = commands.data
-            full = sq.full()
-            retry = (head.op == WRITE_NOTIFY) & (head.mode == TRANSMIT) & full
-            if ~retry:
-                q = commands.pop()
-                issue = q.op
-                if q.op == SUBSCRIBE:
-                    registering = registering & ~(one << q.counter)
-                    slot = Subscription(target=q.target, spr=q.spr)
-                    satisfied = sha.Subscribe(q.counter, slot)
-                    if satisfied:
-                        ssa.Notify(q.spr)
-                    if q.mode == EXECUTE:
-                        responses.push(reply(q, zero))
-                elif q.op == WRITE_NOTIFY:
-                    result: ac.u64 = 0xFFFFFFFFFFFFFFFF
-                    if ~full:
-                        result = sq.submit(q)
-                    if q.mode == EXECUTE:
-                        responses.push(reply(q, result))
+            q = commands.pop()
+            issue = q.op
+            if q.op == SUBSCRIBE:
+                registering = registering & ~(one << q.counter)
+                slot = Subscription(target=q.target, spr=q.spr)
+                satisfied = sha.Subscribe(q.counter, slot)
+                if satisfied:
+                    ssa.Notify(q.spr)
+            elif q.op == WRITE_NOTIFY:
+                result: ac.u64 = 0xFFFFFFFFFFFFFFFF
+                full = sq.full()
+                if ~full:
+                    result = sq.submit(q)
+                responses.push(reply(q, result))
+            else:
+                assert ~pending[q.tid], "duplicate wait"
+                mask = q.mask if q.op == WAIT_ANY else one << q.spr
+                waits[q.tid] = WaitEntry(op=q.op, tag=q.tag, mask=mask, slot=q.slot)
+                pending = pending | (one << q.tid)
+                if q.op == BSP:
+                    bsp = bsp | slot_bit(q.slot)
                 else:
-                    assert ~pending[q.tid], "duplicate wait"
-                    mask = q.mask if q.op == WAIT_ANY else one << q.spr
-                    waits[q.tid] = WaitEntry(op=q.op, tag=q.tag, mask=mask, slot=q.slot)
-                    pending = pending | (one << q.tid)
-                    if q.op == BSP:
-                        bsp = bsp | slot_bit(q.slot)
-                    else:
-                        assert (q.op == WAIT) | (q.op == WAIT_ANY), "invalid command"
+                    assert (q.op == WAIT) | (q.op == WAIT_ANY), "invalid command"
         rr = rr + 1
         events = ssa.Ready()
         armed = ssa.Reserved()

@@ -2,7 +2,7 @@
 #include "interfaces/node.hpp"
 #include "pycircuit_system.hpp"
 #include <string>
-namespace split {
+namespace dut {
 using gfsim::Bits;
 template <class T> auto wire(const T &v) { return gfsim::wire<T>::known(v); }
 inline auto bit(bool v) { return wire(Bits<1>(v)); }
@@ -30,4 +30,4 @@ auto tick(D &dut, typename D::Inputs &in, bool reset = false) {
   }
   return dut.sample();
 }
-} // namespace split
+} // namespace dut

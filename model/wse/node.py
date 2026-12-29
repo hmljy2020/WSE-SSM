@@ -1,13 +1,12 @@
 """Core-clock endpoint. Compose the CU, DMA engines, network port and SRAM."""
 
 import pycircuit as ac
-from wse.bank import Arbiter, SramController, H, V, RX, DMA
+from wse.sram import Arbiter, SramController, H, V, RX, DMA
 from wse.command import Command, Response
 from wse.cu import CU, Control
 from wse.dma import SubmissionQueue, TxEngine, RxEngine
 from wse.ni import (
     NetworkInterface,
-    Outbound,
     address,
     local,
     PUSH,
@@ -33,6 +32,12 @@ class Inputs:
 
 
 @ac.struct
+class Outputs:
+    packet: Tile
+    completion: Response
+
+
+@ac.struct
 class Status:
     port: ac.u3
     reply: Tile
@@ -46,7 +51,7 @@ class Status:
 
 
 @ac.module
-def NodeDUT(p: Inputs) -> tuple[Control, Outbound, Status]:
+def NodeDUT(p: Inputs) -> tuple[Control, Outputs, Status]:
     sq = SubmissionQueue()
     cu, control = CU(p.cmd, p.start, sq)
     tx = TxEngine(sq)
@@ -56,15 +61,12 @@ def NodeDUT(p: Inputs) -> tuple[Control, Outbound, Status]:
     memory = SramController()
 
     @ac.rule
-    def output() -> Outbound:
-        # CU replies have priority over the optional local TX completion.
-        waiting = cu.has_response()
-        idle = p.h
-        idle.length = 0
-        none = Response(tid=0, tag=0, op=0, result=0)
-        result = Outbound(packet=idle, completion=none)
+    def output() -> Outputs:
+        # Command replies and network traffic have independent backpressure.
+        result = Outputs()
         if p.tx_ready:
-            result = ni.transmit(p.take & ~waiting)
+            result.packet = ni.transmit()
+        waiting = cu.has_response()
         if p.take & waiting:
             result.completion = cu.respond()
         return result
@@ -84,7 +86,7 @@ def NodeDUT(p: Inputs) -> tuple[Control, Outbound, Status]:
             status.incoming = (beat.count != 0) & (beat.port == RX) & (t.kind == PUSH)
             if beat.done:
                 if beat.port == DMA:
-                    ni.send(t, beat.completion)
+                    ni.send(t)
                 elif t.kind == PUSH:
                     complete = rx.committed(t)
                     if complete:
@@ -110,10 +112,9 @@ def NodeDUT(p: Inputs) -> tuple[Control, Outbound, Status]:
             dma = sq.valid()
             port = arbiter.grant(h, v, incoming, dma & space)
             status.port = port
-            none = Response(tid=0, tag=0, op=0, result=0)
             if port == DMA:
                 piece = tx.next_fragment(p.node)
-                memory.start(port, piece.packet, piece.src, piece.completion)
+                memory.start(port, piece.packet, piece.src)
                 status.dma = 1
                 status.txn = piece.packet.txn
             elif port == RX:
@@ -123,13 +124,13 @@ def NodeDUT(p: Inputs) -> tuple[Control, Outbound, Status]:
                 elif packet.kind >= DATA:
                     status.reply = packet
                 else:
-                    memory.start(port, packet, packet.dst, none)
+                    memory.start(port, packet, packet.dst)
             elif (port == H) | (port == V):
                 request = p.h if port == H else p.v
                 if local(request, p.node, p.wide):
-                    memory.start(port, request, request.dst, none)
+                    memory.start(port, request, request.dst)
                 else:
-                    ni.send(request, none)
+                    ni.send(request)
         return status
 
     return control, output, service

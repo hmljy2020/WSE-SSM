@@ -1,10 +1,10 @@
 #pragma once
 #include "interfaces/port.hpp"
 #include "pycircuit_support.hpp"
-namespace split {
+namespace dut {
 // Separate evaluation from publication. No same-tick read-through or reuse.
 template <class T> class AsyncFIFO {
-  Crossing<T> fifo;
+  TimedQueue<T> fifo;
   T offered{};
   const T *head = nullptr;
   bool space = false;
@@ -43,8 +43,11 @@ struct NetworkBridge {
     }
   }
   void commit(const Port &p, const Pins &core, const Pins &noc) {
-    tx.commit(noc.accepted, core.sent, p.toCore(), p.toNoc());
-    rx.commit(core.accepted, noc.sent, p.toNoc(), p.toCore());
+    const auto &clk = p.clock;
+    auto toCore = clk.after(clk.corePeriod, clk.corePhase, p.cfg.stages);
+    auto toNoc = clk.after(clk.nocPeriod, clk.nocPhase, p.cfg.stages);
+    tx.commit(noc.accepted, core.sent, toCore, toNoc);
+    rx.commit(core.accepted, noc.sent, toNoc, toCore);
   }
 };
-} // namespace split
+} // namespace dut

@@ -43,10 +43,8 @@ def check_metrics(folder, count, latency, tiles, payload, ops, four_pe, jobs, el
     if len(cores) != count:
         raise AssertionError("missing core statistics")
 
-    summary.update(backend="gfsim_core" if latency else "gfrun_core", cores=cores)
+    summary.update(backend="gfsim_core", cores=cores)
     for i, core in enumerate(cores):
-        if latency is None:
-            continue
         counters = pmu(folder / f"core_{i}_pmu.log")
         if (
             core["core"] != i
@@ -92,28 +90,21 @@ def check_metrics(folder, count, latency, tiles, payload, ops, four_pe, jobs, el
                 cube_busy_pe_cycles=busy,
                 cube_overlap=busy > active,
             )
-    if "arrivals" in cores[0]:
-        summary["arrivals"] = sum(core["arrivals"] for core in cores)
-        summary["commands"] = sum(core["commands"] for core in cores)
-        summary["descriptors"] = sum(core["descriptors"] for core in cores)
-    if latency is not None:
-        ns_per_tick = 1e9 / (summary["core_period"] * summary["core_hz"])
-        timing_key = (
-            "latency_core_cycles" if "arrivals" in summary else "latency_noc_cycles"
-        )
-        summary[timing_key] = latency
-        summary["simulated_ns"] = summary["ticks"] * ns_per_tick
-        for core in cores:
-            core["ipc"] = core["insts"] / core["cycles"]
-            if core["replies"]:
-                core["mean_memory_ns"] = (
-                    core["memory_ticks"] * ns_per_tick / core["replies"]
-                )
+    for key in ("arrivals", "commands", "descriptors"):
+        summary[key] = sum(core[key] for core in cores)
+    summary["latency_core_cycles"] = latency
+    ns_per_tick = 1e9 / (summary["core_period"] * summary["core_hz"])
+    summary["simulated_ns"] = summary["ticks"] * ns_per_tick
+    for core in cores:
+        core["ipc"] = core["insts"] / core["cycles"]
+        if core["replies"]:
+            core["mean_memory_ns"] = (
+                core["memory_ticks"] * ns_per_tick / core["replies"]
+            )
     for name, data in (("summary", summary), ("host", host)):
         (folder / f"{name}.json").write_text(dumps(data, indent=2) + "\n")
-    unit = "core cycles" if latency else "functional steps"
     print(
-        f"{folder.name}: {summary['core_cycles']} {unit}, {summary['noc_cycles']} NoC cycles, "
+        f"{folder.name}: {summary['core_cycles']} core cycles, {summary['noc_cycles']} NoC cycles, "
         f"{tiles} tiles, {payload} B, {sum(c['insts'] for c in cores)} retired instructions",
         flush=True,
     )

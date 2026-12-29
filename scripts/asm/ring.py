@@ -3,8 +3,9 @@
 from random import Random
 from struct import pack
 
-from .control import Mmio, Register
+from .native import command, Register
 from .blockisa import (
+    finish,
     BSP,
     ND_TO_N8,
     SEND,
@@ -30,14 +31,13 @@ INBOX = B + TILE
 HISTORY = INBOX + TILE
 
 
-def kernel(backend):
+def kernel():
     # Local parameters: next node and number of hops. r7 is the round, r8
     # points at the most recent partial sum, r13 always points at A @ B.
     code = block(
-        *load_constant(6, backend.base),
         *load_constant(9, SRC),
         lwi(4, 9),
-        backend.peer(),  # PEER
+        addi(19, 4, 0),  # PEER
         lwi(14, 9, 4),
         addi(7, 0, 0),
         *load_constant(8, HISTORY),
@@ -50,22 +50,20 @@ def kernel(backend):
     code += tload(10) + tload(11, ND_TO_N8) + tmatmul() + tstore(8, cube=True)
 
     loop = len(code)
-    code += backend.command(
-        SUBSCRIBE, addi(7, 7, 1), target=Register(7), counter=1, spr=2
-    )
-    code += backend.command(SEND, src=Register(8), dst=INBOX, length=TILE, counter=1)
-    code += backend.command(WAIT, spr=2)
+    code += command(SUBSCRIBE, addi(7, 7, 1), target=Register(7), counter=1, spr=2)
+    code += command(SEND, src=Register(8), dst=INBOX, length=TILE, counter=1)
+    code += command(WAIT, spr=2)
     code += block(addi(8, 8, TILE))
     code += tload(13) + tload(12) + tadd() + tstore(8)
     # All readers must finish before any sender can reuse its peer's inbox.
-    code += backend.command(BSP, slot=3)
+    code += command(BSP, slot=3)
     code += block(setc_ne(7, 14), branch=loop - len(code))
-    return code + backend.finish()
+    return code + finish()
 
 
-def images(count, stride, backend=Mmio):
+def images(count, stride):
     rng = Random(42)
-    code = kernel(backend)
+    code = kernel()
     result = []
     for i in range(count):
         params = pack("<II", (i + stride) % count, count - 1)

@@ -1,10 +1,8 @@
 """Bare-metal BlockISA encodings for the WSE examples, assembled without a toolchain."""
 
-from struct import pack
+from struct import pack, unpack_from
 
 ENTRY = 0x1000
-MMIO = 0x10000000
-FINISH = 0x10009000
 SRC = 0x20000
 SUBSCRIBE, WAIT, WAIT_ANY, SEND, BSP = 6, 7, 8, 9, 12
 
@@ -52,9 +50,11 @@ def setc_ne(lhs, rhs):
     return (rhs << 20) | (lhs << 15) | 0x1065
 
 
-def finish(*tail, status=0x5555):
-    # Test finisher stops the entire core. Synchronize all PEs first.
-    return block(*load_constant(6, FINISH), *load_constant(4, status), swi(4, 6), *tail)
+def finish():
+    # SSM bare-metal exit(0), the only system call in a workload.
+    return block(addi(21, 0, 93), addi(2, 0, 0)) + pack(
+        "<HIII", 0x0840, 0x0010302B, 1, 0x21
+    )
 
 
 def elf(code, data):
@@ -76,6 +76,17 @@ def elf(code, data):
             "<IIQQQQQQ", 1, flags, offset, addr, addr, len(part), len(part), page
         )
     return (image.ljust(page, b"\0") + code).ljust(data_offset, b"\0") + data
+
+
+def initial_data(image):
+    """Extract the initial SRAM data from a generated ELF64 image."""
+    (phoff,) = unpack_from("<Q", image, 32)
+    stride, count = unpack_from("<HH", image, 54)
+    for i in range(count):
+        kind, _, offset, addr, _, size = unpack_from("<II4Q", image, phoff + i * stride)
+        if kind == 1 and addr == SRC:
+            return image[offset : offset + size]
+    raise ValueError(f"No data segment at {SRC:#x}")
 
 
 # B.IOR uses the byte stride in r17. The local FP32 A and result tiles
@@ -158,3 +169,20 @@ def tadd(cols=16, *, rows=16, four_pe=False):
 def trelu():
     # TRELU.F32 on the latest cube output, U#0 -> T.
     return pack("<6I", 0x09719181, dim(0, 16), dim(1, 16), dim(2, 16), 0x010A5213, 1)
+
+
+def per_pe(rd, base, shift):
+    # r14 is THREAD_ID. A PE owns 64 KiB of weights and 4 KiB of output.
+    return [*load_constant(rd, base), slli(15, 14, shift), add(rd, rd, 15)]
+
+
+def wait_word(offset, value):
+    return block(lwi(5, 7, offset), addi(4, 0, value), setc_ne(5, 4), branch=0)
+
+
+def rendezvous(offset):
+    # r16 = SRC + 4 * THREAD_ID. Each PE publishes to a distinct word.
+    code = block(addi(5, 14, 1), swi(5, 16, offset))
+    for pe in range(4):
+        code += wait_word(offset + 4 * pe, pe + 1)
+    return code

@@ -1,3 +1,4 @@
+#include "core_factory.h"
 #include "interfaces/fabric.hpp"
 #include "scheduler.hpp"
 #include <charconv>
@@ -16,23 +17,13 @@ static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg,
   CorePool pool(nodes, std::min<unsigned>(cfg.jobs, nodes.size()));
   auto start = std::chrono::steady_clock::now();
   while (clock.cores < cfg.limit) {
-    if (clock.coreEdge()) {
-      for (auto &node : nodes)
-        node.bus.publish();
+    if (clock.coreEdge())
       pool.step();
-      for (auto &n : nodes)
-        n.bus.collect();
-    }
-#ifdef WSE_SPLIT
     mesh.step();
-#else
-    if (clock.nocEdge())
-      mesh.step();
-#endif
     auto tick = clock.tick;
     clock.advance();
     if (!std::all_of(nodes.begin(), nodes.end(),
-                     [](const Node &n) { return n.core->done(); }))
+                     [](const Node &n) { return n.core.done(); }))
       continue;
     // Once SSM halts it cannot consume another response.
     for (auto &n : nodes)
@@ -61,21 +52,17 @@ static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg,
               << " hops=" << mesh.hops << " link_cycles=" << mesh.wireCycles
               << " steps=";
     for (unsigned i = 0; i < nodes.size(); i++)
-      std::cout << (i ? "," : "") << nodes[i].core->cycle();
+      std::cout << (i ? "," : "") << nodes[i].core.cycle();
     std::cout << '\n';
     return;
   }
   for (auto &n : nodes) {
     uint64_t pc = 0;
-    n.core->get_pc(pc);
+    n.core.get_pc(pc);
     std::cerr << "core=" << n.port.id << " pc=" << pc
-              << " mmio_writes=" << n.bus.mmioWrites
-              << " cmd=" << n.bus.reg[SocEndpoint::Cmd]
               << " outstanding=" << n.port.live.size() << '\n';
   }
-#ifdef WSE_SPLIT
   mesh.diagnose(std::cerr);
-#endif
   throw std::runtime_error("cycle limit before cores and network drained");
 }
 
@@ -86,24 +73,10 @@ int main(int argc, char **argv) try {
   int i = 1;
   while (i < argc && std::string_view(argv[i]).starts_with("--")) {
     std::string_view opt = argv[i++];
-#ifdef WSE_TIMING
-#ifdef WSE_NATIVE
-    if (opt == "--native") {
-      cfg.native = true;
-      continue;
-    }
-#endif
-    if (opt == "--service") {
-      cfg.service = true;
-      continue;
-    }
-#endif
-#ifdef WSE_SPLIT
     if (opt == "--mesh-first") {
       cfg.meshFirst = true;
       continue;
     }
-#endif
     if (opt == "--four-pe") {
       cfg.fourPe = true;
       continue;
@@ -146,7 +119,6 @@ int main(int argc, char **argv) try {
     else
       throw std::runtime_error("unknown option: " + std::string(opt));
   }
-  require(!cfg.service || !cfg.native, "conflicting instruction interfaces");
   unsigned n = argc - i;
   if (!count)
     count = n == 2 || n == 5 ? 2 : Fabric::capacity();
@@ -157,15 +129,9 @@ int main(int argc, char **argv) try {
               (core_capabilities() & CORE_CAP_PHASE_API) &&
               !(core_capabilities() & CORE_CAP_STUB),
           "SSM ABI mismatch");
-#ifdef WSE_TIMING
   require(!setenv("GFSIM_CORE_BOOT", cfg.fourPe ? "fourpe" : "baremetal", 1),
           "cannot configure timing model");
   std::cout << "backend=gfsim_core latency=" << cfg.latency << '\n';
-#else
-  require(core_capabilities() & CORE_CAP_INSTRUCTION_EXECUTION,
-          "missing functional core");
-  std::cout << "backend=gfrun_core (functional steps)\n";
-#endif
   Clock clock(cfg);
   std::deque<Node> nodes;
   for (unsigned j = 0; j < count; ++j)

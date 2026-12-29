@@ -53,12 +53,7 @@ void test(uint64_t coreHz) {
   // Like the simulator, do core work before NoC work at coincident edges.
   auto nextCore = [&] {
     do {
-#ifdef WSE_SPLIT
       fabric.step();
-#else
-      if (clock.nocEdge())
-        fabric.step();
-#endif
       clock.advance();
       require(clock.cores < 512, "H/V timeout");
     } while (!clock.coreEdge());
@@ -178,21 +173,18 @@ void test(uint64_t coreHz) {
           "expected four remote requests and four replies");
   // A core blocked on an event may still need an instruction fetch or
   // memory response to make progress. Do not notify until the read retires.
-  auto step = [&] {
-    nextCore();
-    for (auto &endpoint : bus)
-      endpoint.publish();
+  auto issue = [&](unsigned node, ExternalRequest r) {
+    while (!bus[node].offer(r))
+      nextCore();
   };
-  a.issue({Subscribe, 0, 0, 0, 0, 1, 1, 2, 0, 0});
-  while (!a.drained())
-    step();
+  issue(0, {Subscribe, 0, 0, false, {1, 1, 2}});
   for (auto op : {Wait, Bsp}) {
-    a.issue({op, 0, 0, 0, 0, 0, 0, 2, 0, 0});
+    issue(0, {op, 0, 1, true, {op == Wait ? 2u : 0u}});
     for (int delay = 0; delay < 5; ++delay)
-      step();
+      nextCore();
     auto read = transfers[op == Wait ? 0 : 1].request(7, true);
     while (!bus[0].can_send_req(read))
-      step();
+      nextCore();
     bus[0].send_channel(read);
     soc_recv_msg_t reply;
     Data bytes{};
@@ -201,16 +193,22 @@ void test(uint64_t coreHz) {
     reply.data = bytes.data();
     reply.size = bytes.size();
     while (!bus[0].has_pop_req(reply))
-      step();
-    require(bus[0].recv_channel(&reply) == 7 && a.cmd, "early release");
-    Command cmd{op == Wait ? Send : Bsp, 0, 0, 0, 4, 1, 0, 0, 0, 0};
-    if (cmd.op == Send)
-      cmd.mode = ReplyMode::Transmit;
-    b.issue(cmd);
-    while (!fabric.drained())
-      step();
+      nextCore();
+    require(bus[0].recv_channel(&reply) == 7 && !a.completion, "early release");
     if (op == Wait)
-      require(bus[0].reg[SocEndpoint::Result] == 2, "wrong event");
+      issue(1, {Send, 0, 2, true, {0, 0, 1u << 8, 4}});
+    else
+      issue(1, {Bsp, 0, 2, true, {0}});
+    for (unsigned i : {0u, 1u}) {
+      ExternalResult result{};
+      while (!bus[i].receive(result))
+        nextCore();
+      require(result.tag == i + 1 &&
+                  result.value == (i == 0 && op == Wait ? 2u : 0u),
+              "unexpected external reply");
+    }
+    while (!fabric.drained())
+      nextCore();
   }
   std::cout << "PASS H/V memory, core=" << coreHz << " NoC=" << cfg.nocHz
             << '\n';

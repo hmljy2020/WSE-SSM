@@ -3,7 +3,7 @@
 #include "ports.hpp"
 unsigned Fabric::capacity() { return Capacity; }
 unsigned Fabric::columns() { return Columns; }
-namespace split {
+namespace dut {
 class Network final : public MeshModel {
   mesh_dut dut;
 
@@ -40,4 +40,4 @@ public:
   }
 };
 std::unique_ptr<MeshModel> makeMesh() { return std::make_unique<Network>(); }
-} // namespace split
+} // namespace dut
