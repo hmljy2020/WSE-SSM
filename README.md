@@ -1,0 +1,52 @@
+# WSE-SSM
+
+独立的多核联合仿真工程。每个节点运行一颗原生 SuperScalarModel 核，pyCircuit 生成路由器、链路、写回行控制、通知和 BSP。默认核频率 1.65 GHz，NoC 频率 2 GHz。可选 3×3 和 5×8 网格，节点支持 1 或 4 个硬件线程。
+
+**当前可用范围**　功能版可校验 40 核 FFN 和 40 核 × 4 PE 的 KV 投影。时序版可校验跨行往返和四 PE 数据交换。原生时序核的矩阵乘、已预热接收区的再次读取仍有可复现的数值差异。详见[验证记录](docs/validation.md)与[接口约定](docs/protocol.md)。
+
+## 构建
+
+从本仓库根目录执行。依赖 Linux 小端主机、Git、Bash、CMake 3.25+、Ninja、Python 3.11+、C++20 和带 MLIR 的 LLVM 22.1.8 开发环境。LLVM 与 MLIR 使用同一套安装，按 [pyCircuit 安装说明](external/pyCircuit/docs/getting-started/installation.md)准备依赖。确认 C++ 标准库支持 `std::barrier` 和 `std::jthread`。
+
+```bash
+git submodule update --init
+cmake -S . -B build -G Ninja -DWSE_JOBS=16 \
+  -DLLVM_DIR="$LLVM_DIR" -DMLIR_DIR="$MLIR_DIR"
+cmake --build build
+ctest --test-dir build --output-on-failure -j2
+```
+
+`LLVM_DIR`、`MLIR_DIR` 分别指向含 LLVMConfig.cmake、MLIRConfig.cmake 的目录。如果本地 LLVM 需要单独指定 zstd，可另传 `-Dzstd_LIBRARY=/path/to/libzstd.a`。本机工作目录的 `source build/env.sh` 可恢复已验证的编译环境，路径配置仅供本机使用。自定义构建目录时给 Python 测试设置对应的绝对路径 `WSE_BUILD`。
+
+构建先从固定的子模块编译 SDK，再分别链接两个网格并生成行为级 C++，最后在独立构建目录中编译原生 SSM 及宿主。检查 `build/noc-*/gfir` 和 `build/noc-*/cpp` 可以追溯每个生成物。SSM 的源码和构建文件保持上游原样。
+
+## 运行与校验
+
+仅运行可信 ELF。时序版的 SSM 允许客体调用宿主系统调用。下列命令调用已保存的 ELF，无需运行生成脚本。
+
+```bash
+python3 scripts/test.py --ffn --jobs 4 --check-serial
+python3 scripts/test.py --mesh-5x8 --jobs 16 --check-serial
+python3 scripts/test.py --kv --jobs 20 --check-serial
+python3 scripts/test.py --timing --exchange 40 --jobs 20 --check-serial
+```
+
+`--jobs` 只选择宿主仿真线程数。硬件线程数由负载选择，KV 与 exchange 都启用四 PE。串行对照会重跑相同 ELF，比较数据段快照、NoC 事件、周期及模型计数器。数值校验另外用独立参考计算检查。功能版的核步数只适合检查执行顺序。
+
+测试输出在 `build/<case>/` 或 `build/timing-<latency>/<case>/`。其中 `noc.log` 为独立网络事件流，`events.log` 保留 SSM 原始输出，`ram*.bin` 是各核数据段，`summary.json` 保存模型统计，`host.json` 记录墙钟时间及峰值内存。时序版还保存原生 PMU。统计文件在数值比较前写出，请以测试退出码判断成功。FFN 与 KV 只有在所有节点校验通过后才发布 `output.csv`。
+
+## 目录与升级
+
+| 路径 | 职责 |
+| --- | --- |
+| [external](.gitmodules) | 两个固定提交的 Git 子模块。用 `git submodule status` 查看版本 |
+| [interfaces](interfaces/) | 宿主请求、应答、跨时钟队列及网格接口 |
+| [model/system](model/system/) | 时钟、并行调度、运行和退出 |
+| [model/adapters](model/adapters/) | SSM 原生接口和 pyCircuit C++ 端口的适配 |
+| [model/wse](model/wse/) | pyCircuit 组件，基于 [WSE-Lite](external/pyCircuit/designs/wse/wse-lite/) 扩展 |
+| [generated](generated/) | 已展开的两个网格 Python 源文件和 C++ 端口绑定 |
+| [workloads](workloads/README.md) | 功能、时序和诊断用的 391 份 ELF |
+| [scripts](scripts/) | 手写指令编码、网格与 ELF 生成、运行、结果校验和 PMU 解析 |
+| [tests](tests/) | 独立双时钟、H/V 和原生单核矩阵乘复现 |
+
+上游补齐通信指令后，优先替换 [SSM 适配层](model/adapters/ssm/) 和 [guest 控制序列](scripts/asm/control.py)。保留 Port 事务、时钟、网格和参考计算，先让新旧控制入口跑通同一组往返与四 PE 交换，再更新 gitlink。构建接入点在 [cmake](cmake/)。模型衍生自 PTO-ISA pyCircuit，保留 [BSD 3-Clause 许可](LICENSE)。子模块遵循各自的许可。
