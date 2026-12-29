@@ -151,17 +151,23 @@ def tmatmul(m=16, n=16, k=16, *, four_pe=False):
     )
 
 
-def tadd(cols=16, *, rows=16, four_pe=False):
+# B.IOT names relative sources in the T and U hands. Index 0 is newest.
+T0, T1, U0, U1 = 0, 1, 16, 17
+
+
+def tadd(cols=16, *, rows=16, four_pe=False, sources=(T1, T0), to_u=False):
     # LB2 describes the physical pitch implied by SizeCode. M16 has at
     # least two FP32 columns per 128-byte cell, even for one valid column.
     physical_cols = 1 << max(1, (cols - 1).bit_length())
+    lhs, rhs = sources
+    binding = 0x00084013 | (lhs << 20) | (rhs << 26) | (int(to_u) << 7)
     return pack(
         "<6I",
         0x08019181,  # TADD.F32
         dim(0, cols),
         dim(1, rows),
         dim(2, physical_cols),
-        iot(0x00184013, four_pe, 16 * physical_cols * 4),  # T#1, T#0 -> T
+        iot(binding, four_pe, 16 * physical_cols * 4),
         1,
     )
 

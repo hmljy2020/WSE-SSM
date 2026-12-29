@@ -210,3 +210,104 @@ def kv(data, received, result):
         "all partials, inboxes and 4096 outputs match",
         flush=True,
     )
+
+
+def mla(data, received, result, rotations=6):
+    if rotations not in (0, 1, 6):
+        raise ValueError("invalid MLA rotation count")
+    spill_all = rotations == 6
+    # Independent K-panel products in units of 1/64. Each row of the mesh
+    # owns one contiguous band of the output, with a half-width final band.
+    products, inbox, sums = (offset * TILE for offset in (504, 560, 632))
+    output = sums + 8 * 8192
+    wrong = 0
+    outputs = []
+    expected = list(map(bytearray, data))
+    bad_transfers = []
+
+    def save(node, offset, values):
+        part = fp32(values)
+        expected[node][offset : offset + len(part)] = part
+
+    def add(a, b):
+        return [x + y for x, y in zip(a, b, strict=True)]
+
+    for row, n in enumerate((128, 128, 128, 128, 64)):
+        root = 8 * row
+        panels = []
+        for p in range(7):
+            blocks = []
+            for node in range(root, root + 8):
+                x = unpack_matrix(data[node], 8 * p, 16 * 128)
+                weights = unpack_matrix(data[node], 56 + 64 * p, 128 * n)
+                product = multiply(x, weights, k=128, n=n)
+                if spill_all:
+                    save(node, products + p * 8192, product)
+                blocks.append(product)
+            panels.append(blocks)
+
+        # The final answer must match a direct sum over all 56 products.
+        total = fp32(
+            list(map(sum, zip(*(v for panel in panels for v in panel), strict=True)))
+        )
+        actual = received[root][output : output + len(total)]
+        outputs.append(unpack_from(f"<{16*n}f", actual))
+        wrong += sum(
+            actual[i : i + 4] != total[i : i + 4] for i in range(0, len(total), 4)
+        )
+
+        def transfer(src, dst, slot, partial):
+            start = products if slot == 0 else sums + (slot - 1) * 8192
+            dest = inbox + slot * 8192
+            # A local accumulator reaches SRAM only at publication or at
+            # the root. Validate both endpoints and every untouched byte.
+            save(root + src, start, partial)
+            save(root + dst, dest, partial)
+            if (
+                received[root + src][start : start + 64 * n]
+                != received[root + dst][dest : dest + 64 * n]
+            ):
+                bad_transfers.append((root + src, root + dst, slot))
+
+        partials = panels[0].copy()
+        for slot, panel in enumerate(panels[1:]):
+            if slot >= 6 - rotations:
+                partials = partials[-1:] + partials[:-1]
+                for col, values in enumerate(partials):
+                    transfer((col - 1) % 8, col, slot, values)
+            for col in range(8):
+                partials[col] = add(partials[col], panel[col])
+                if spill_all:
+                    save(root + col, sums + slot * 8192, partials[col])
+
+        for slot, stride in enumerate((1, 2, 4), 6):
+            for col in range(0, 8, 2 * stride):
+                transfer(col + stride, col, slot, partials[col + stride])
+                partials[col] = add(partials[col], partials[col + stride])
+                if spill_all:
+                    save(root + col, sums + slot * 8192, partials[col])
+        save(root, output, partials[0])
+        if fp32(partials[0]) != total:
+            raise AssertionError("MLA schedule does not cover K exactly once")
+
+    print(
+        f"MLA: {len(bad_transfers)}/{5*(8*rotations+7)} transferred buffers differ from source SRAM, "
+        f"{wrong}/9216 FP32 outputs differ from reference",
+        flush=True,
+    )
+    if bad_transfers:
+        raise AssertionError(
+            f"first mismatched MLA transfer (src, dst, slot): {bad_transfers[0]}"
+        )
+    for node, image in enumerate(expected):
+        compare(node, received[node], image)
+    if wrong:
+        raise AssertionError("incorrect MLA output")
+    with result.open("w", newline="") as out:
+        csv = writer(out, lineterminator="\n")
+        for r in range(16):
+            csv.writerow(
+                value
+                for band in outputs
+                for value in band[r * (len(band) // 16) : (r + 1) * (len(band) // 16)]
+            )

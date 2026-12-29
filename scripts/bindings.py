@@ -13,13 +13,19 @@ def insert(path, marker, replacement):
 
 
 def expose_sram(cpp):
-    # Instance names are compiler-generated. Bind by the unique 100 MiB shape.
+    # Match the named pyCircuit instances, independent of emitter ordering.
     support = cpp / "pycircuit_support.hpp"
     banks = re.findall(
-        r"SyncMemory<gfsim::Bits<8192>, 17, 102400, 1> (\w+);", support.read_text()
+        r"SyncMemory<gfsim::Bits<1024>, 18, 204800, 1> (\w+);", support.read_text()
     )
-    if len(banks) != 1:
-        raise ValueError(f"expected one Node SRAM, found {banks}")
+    if len(banks) != 4:
+        raise ValueError(f"expected four Node SRAM banks, found {banks}")
+    cases = []
+    for i in range(4):
+        suffix = f"memory.bank{i}.ram".encode().hex()
+        (bank,) = [name for name in banks if name.endswith(suffix)]
+        cases.append(f"case {i}: return pyc_body.{bank}.pv_rows()[row];")
+    lookup = " ".join(cases)
     marker = "class SyncMemory {"
     insert(
         support,
@@ -30,13 +36,15 @@ def expose_sram(cpp):
     insert(
         cpp / "sources/wse/node.hpp",
         marker,
-        marker + f"\n  auto &pv_rows() {{ return pyc_body.{banks[0]}.pv_rows(); }}",
+        marker
+        + f"\n  auto &pv_row(unsigned bank, unsigned row) {{ switch(bank) {{ {lookup} }} __builtin_unreachable(); }}",
     )
     marker = "  void drive("
     insert(
         cpp / "pycircuit_system.hpp",
         marker,
-        "  auto &pv_rows() { return root_->pv_rows(); }\n" + marker,
+        "  auto &pv_row(unsigned bank, unsigned row) { return root_->pv_row(bank, row); }\n"
+        + marker,
     )
 
 

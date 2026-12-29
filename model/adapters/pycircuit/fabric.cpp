@@ -1,6 +1,7 @@
 #include "interfaces/fabric.hpp"
 #include "model/system/network_bridge.hpp"
 #include "pycircuit_system.hpp"
+#include <bit>
 #include <ostream>
 
 using namespace dut;
@@ -85,17 +86,16 @@ void Fabric::observeCore(unsigned i, bool hadCompletion) {
   if (s.wake)
     log() << " wake=1\n";
   if (s.reading)
-    log() << " source=" << s.txn << '\n';
-  if (s.grant)
-    ++p.rows;
+    log() << " source=" << s.sourceTxn << '\n';
+  p.rows += std::popcount(s.bankReads | s.bankWrites);
   if (s.incoming) {
-    delivered += s.grant;
-    log() << " write=" << s.dst << " bytes=" << s.grant << " txn=" << s.txn
+    delivered += s.rxBytes;
+    log() << " write=" << s.dst << " bytes=" << s.rxBytes << " txn=" << s.txn
           << '\n';
   }
   if (s.arrival) {
     ++p.arrivals;
-    log() << " arrival=" << s.txn << '\n';
+    log() << " arrival=" << s.arrivalTxn << '\n';
   }
   if (pins.accepted && pins.input->kind.value() == PacketKind::Push) {
     ++received;

@@ -37,6 +37,136 @@ constexpr Transfer transfers[] = {
     {1, 0, 1, remote, Transfer::Partial},
 };
 
+// The first 32 reads must sustain II=1. Follow them with read/write
+// hazards, including a split transaction that must hold the access stage.
+void pipeline() {
+  Config cfg;
+  cfg.coreHz = cfg.nocHz;
+  Clock clk(cfg);
+  Port port(0, 1, cfg, clk);
+  SocEndpoint bus(port);
+  constexpr unsigned count = 40, width = 128;
+  std::array<uint8_t, 4096> bytes{};
+  for (unsigned i = 0; i < bytes.size(); ++i)
+    bytes[i] = uint8_t(i / width * 17 + i);
+  port.write(bytes.data(), 0, bytes.size());
+  std::array<Data, count> expected{};
+  std::array<unsigned, count> due{};
+  unsigned next = 0;
+  auto step = [&](unsigned grant) {
+    dut::Pins pins{};
+    auto status = port.model->step(port, pins, 0);
+    require(status.grants == grant, "wrong grant or split bubble");
+    clk.advance();
+    unsigned ready = 0;
+    for (auto &l : port.hv)
+      ready += l.rx.front(clk.cores) != nullptr;
+    bool valid = next < count && due[next] == clk.cores;
+    require(ready == unsigned(valid), "unexpected H/V completion cycle");
+    if (valid) {
+      auto &m = port.live.at(next + 1);
+      soc_recv_msg_t response{};
+      Data data{};
+      response.is_read = m.read;
+      response.type = m.read ? SOC_BUS_OP::RDAT : SOC_BUS_OP::WRSP;
+      response.port_id = m.port;
+      response.data = data.data();
+      response.size = width;
+      bool read = m.read;
+      require(bus.recv_channel(&response) == next + 1, "H/V reply reordered");
+      if (read)
+        require(data == expected[next], "pipeline read data mismatch");
+      ++next;
+    }
+  };
+  for (unsigned i = 0; i < count; ++i) {
+    auto addr = i < 32 ? i * width : i < 36 ? 0u : 1000u;
+    bool read = i < 32 || i % 2 == 0;
+    auto lane = bus.get_port_id(addr);
+    auto req = Transfer{0, 0, lane, addr, Transfer::Full}.request(i + 1, read);
+    req.size = width;
+    auto &data = expected[i];
+    if (read) {
+      std::copy_n(bytes.data() + addr, width, data.data());
+    } else {
+      data.fill(uint8_t(i));
+      req.data = data.data();
+      req.byte_mask[0] = req.byte_mask[1] = ~uint64_t{0};
+      std::copy_n(data.data(), width, bytes.data() + addr);
+    }
+    unsigned beats = addr == 1000 ? 2 : 1;
+    due[i] = clk.cores + beats + 3; // Finish at +3, H/V visible on next edge.
+    for (unsigned j = 0; j < beats; ++j) {
+      if (!j)
+        bus.send_channel(req);
+      step(j ? 0 : lane + 1);
+    }
+  }
+  while (next < count)
+    step(0);
+  require(port.drained(), "H/V pipeline did not drain");
+  decltype(bytes) actual;
+  port.read(actual.data(), 0, actual.size());
+  require(actual == bytes, "back-to-back write corrupted SRAM");
+}
+
+// H reads banks 0+1, V writes bank 1. The colliding requests must
+// alternate, while a write to bank 3 can accompany the second H read.
+void bankConflict() {
+  Config cfg;
+  cfg.coreHz = cfg.nocHz;
+  Clock clk(cfg);
+  Port port(0, 1, cfg, clk);
+  SocEndpoint bus(port);
+  Data data{};
+  data.fill(0x59);
+  auto send = [&](unsigned addr, unsigned id, bool read) {
+    auto req =
+        Transfer{0, 0, bus.get_port_id(addr), addr, Transfer::Full}.request(
+            id, read);
+    if (!read) {
+      req.size = 128;
+      req.data = data.data();
+      req.byte_mask[0] = req.byte_mask[1] = ~uint64_t{0};
+    }
+    bus.send_channel(req);
+  };
+  auto step = [&](unsigned grants, unsigned reads, unsigned writes) {
+    dut::Pins pins{};
+    auto s = port.model->step(port, pins, 0);
+    require(s.grants == grants && s.bankReads == reads &&
+                s.bankWrites == writes,
+            "bank conflict or wrong per-bank access");
+    clk.advance();
+  };
+  send(0, 1, true);
+  send(128, 2, false);
+  step(dut::H, 0, 0);
+  send(0, 3, true);
+  step(dut::V, 3, 0);
+  send(384, 4, false);
+  step(dut::H | dut::V, 0, 2);
+  step(0, 3, 8);
+  step(0, 0, 0);
+  step(0, 0, 0);
+  Data expected{};
+  for (unsigned id = 1; id <= 4; ++id) {
+    soc_recv_msg_t response{};
+    response.port_id = (id - 1) % 2;
+    response.is_read = response.port_id == 0;
+    response.type = response.is_read ? SOC_BUS_OP::RDAT : SOC_BUS_OP::WRSP;
+    Data result{};
+    response.size = result.size();
+    response.data = result.data();
+    require(bus.recv_channel(&response) == id, "bank conflict lost a response");
+    if (id == 3)
+      std::fill(expected.begin() + 128, expected.end(), 0x59);
+    if (response.is_read)
+      require(result == expected, "read observed wrong write order");
+  }
+  require(port.drained(), "bank conflict leaked a credit");
+}
+
 void test(uint64_t coreHz) {
   Config cfg;
   cfg.coreHz = coreHz;
@@ -216,6 +346,8 @@ void test(uint64_t coreHz) {
 } // namespace
 
 int main() try {
+  pipeline();
+  bankConflict();
   test(2'000'000'000);
   test(1'650'000'000);
   return 0;

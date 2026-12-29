@@ -60,6 +60,13 @@ def SubmissionQueue():
 class Fragment:
     src: ac.u27
     packet: Tile
+    end: ac.u1
+    src_stride: ac.u27
+    dst_stride: ac.u27
+
+
+def idle_fragment() -> Fragment:
+    return Fragment()
 
 
 @ac.module
@@ -71,7 +78,7 @@ def TxEngine(sq: SubmissionQueue):
     seq: ac.u18 = 0
 
     @ac.method
-    def next_fragment(node: ac.u32) -> Fragment:
+    def preview(node: ac.u32) -> Fragment:
         work = sq.head()
         cmd = work.cmd
         left = cmd.size - col
@@ -98,22 +105,32 @@ def TxEngine(sq: SubmissionQueue):
             offset=seq[0:11],
         )
         src = cmd.src + src_delta + advance
+        return Fragment(
+            src=src,
+            packet=packet,
+            end=end,
+            src_stride=cmd.src_stride,
+            dst_stride=cmd.dst_stride,
+        )
+
+    @ac.method
+    def consume(piece: Fragment) -> None:
+        # Advance only after the source banks and TX credit are granted.
         seq = seq + 1
-        if end:
+        if piece.end:
             col = 0
-            src_delta = src_delta + cmd.src_stride
-            dst_delta = dst_delta + cmd.dst_stride
+            src_delta = src_delta + piece.src_stride
+            dst_delta = dst_delta + piece.dst_stride
             row = row + 1
         else:
             col = col + 1024
-        if last:
+        if piece.packet.enables[0]:
             consumed = sq.pop()
-            assert consumed.txn == work.txn, "descriptor changed"
+            assert consumed.txn == piece.packet.txn, "descriptor changed"
             src_delta = 0
             dst_delta = 0
             seq = 0
             row = 0
-        return Fragment(src=src, packet=packet)
 
 
 @ac.module

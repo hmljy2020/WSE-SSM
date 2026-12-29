@@ -75,7 +75,7 @@ public:
     require(addr <= SRAM && n <= SRAM - addr, "PV read range");
     auto dst = static_cast<uint8_t *>(b);
     while (n) {
-      auto word = dut.pv_rows()[addr / 1024].word(addr % 1024 / 8);
+      auto word = dut.pv_row((addr / 128) % 4, addr / 512).word(addr % 128 / 8);
       auto k = std::min<size_t>(n, 8 - addr % 8);
       std::memcpy(dst, reinterpret_cast<uint8_t *>(&word) + addr % 8, k);
       dst += k;
@@ -87,11 +87,11 @@ public:
     require(addr <= SRAM && n <= SRAM - addr, "PV write range");
     auto src = static_cast<const uint8_t *>(b);
     while (n) {
-      auto &line = dut.pv_rows()[addr / 1024];
-      auto word = line.word(addr % 1024 / 8);
+      auto &line = dut.pv_row((addr / 128) % 4, addr / 512);
+      auto word = line.word(addr % 128 / 8);
       auto k = std::min<size_t>(n, 8 - addr % 8);
       std::memcpy(reinterpret_cast<uint8_t *>(&word) + addr % 8, src, k);
-      line.setWord(addr % 1024 / 8, word);
+      line.setWord(addr % 128 / 8, word);
       src += k;
       addr += k;
       n -= k;
@@ -148,19 +148,27 @@ public:
       return s;
     }
     auto m = known(row);
-    s.port = m.port.value();
-    if (s.port == Grant::H || s.port == Grant::V)
-      p.hv[s.port - Grant::H].tx.pop(p.clock.cores + 1);
-    pins.accepted = s.port == Grant::Rx;
-    if (m.reply.length.value())
-      reply(p, m.reply);
-    s.grant = m.grant.value();
+    s.grants = m.grants.value();
+    if (s.grants & Grant::H)
+      p.hv[0].tx.pop(p.clock.cores + 1);
+    if (s.grants & Grant::V)
+      p.hv[1].tx.pop(p.clock.cores + 1);
+    pins.accepted = s.grants & Grant::Rx;
+    if (m.reply_h.length.value())
+      reply(p, m.reply_h);
+    if (m.reply_v.length.value())
+      reply(p, m.reply_v);
+    s.bankReads = m.bank_reads.value();
+    s.bankWrites = m.bank_writes.value();
+    s.rxBytes = m.rx_bytes.value();
     s.dst = m.dst.value();
     s.incoming = m.incoming.toBool();
     s.txn = m.txn.value();
+    s.sourceTxn = m.source_txn.value();
+    s.arrivalTxn = m.arrival_txn.value();
     s.arrival = m.arrival.toBool();
     s.reading = m.dma.toBool();
-    s.busy = m.busy.toBool() || c.busy.toBool() || s.port || s.dma || s.issue;
+    s.busy = m.busy.toBool() || c.busy.toBool() || s.grants || s.dma || s.issue;
     return s;
   }
 };

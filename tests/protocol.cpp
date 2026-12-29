@@ -1,6 +1,7 @@
 #include "interfaces/fabric.hpp"
 #include "model/system/network_bridge.hpp"
 #include "pycircuit_system.hpp"
+#include <cstring>
 #include <iostream>
 #include <sstream>
 
@@ -176,6 +177,7 @@ void registerOnArrival() {
   };
   step(&fragment);
   require(step().incoming, "missing SRAM write");
+  require(!step().arrival, "Push signaled before the finish stage");
   Command sub{.op = Subscribe, .target = 1, .spr = 1};
   p.cmd = sub;
   auto simultaneous = step();
@@ -234,6 +236,113 @@ void independentOutputs() {
           "last fragment lost");
   p.completion.reset();
   require(!step(true) && !p.completion, "duplicate completion");
+}
+
+// The last 8 KiB of SRAM must stream into eight 1 KiB packets. Measure
+// only bank reads, independent of command setup and output latency.
+void readBandwidth() {
+  Config cfg;
+  cfg.coreHz = cfg.nocHz;
+  Clock clk(cfg);
+  Port p(0, 2, cfg, clk);
+  constexpr unsigned bytes = 8192;
+  std::array<uint64_t, bytes / 8> data{};
+  for (unsigned i = 0; i < data.size(); ++i)
+    data[i] = 0xfdbc854776ae5b61ULL * (i + 1);
+  p.write(data.data(), SRAM - bytes, bytes);
+  p.cmd = Command{.op = Send, .src = SRAM - bytes, .peer = 1, .length = bytes};
+  unsigned reads = 0, packets = 0;
+  for (unsigned i = 0; i < 40; ++i) {
+    Packet out{};
+    Pins pins{nullptr, &out};
+    auto s = p.model->step(p, pins, 0);
+    if (s.accepted)
+      p.cmd.reset();
+    require(!s.bankWrites, "unexpected write during read test");
+    if (s.bankReads || (reads && reads < bytes / 512)) {
+      require(s.bankReads == 0xf, "gap in four-bank read stream");
+      ++reads;
+    }
+    if (pins.sent) {
+      require(packets < 8 && out.kind.value() == Push &&
+                  out.length.value() == 1024 && out.offset.value() == packets,
+              "wrong DMA fragment at full read bandwidth");
+      for (unsigned j = 0; j < 128; ++j)
+        require(out.data.word(j) == data[128 * packets + j],
+                "DMA stripe assembly corrupted data");
+      ++packets;
+    }
+    clk.advance();
+  }
+  require(reads == 16 && packets == 8, "expected 512 B/cycle for 16 cycles");
+  std::cout << "PASS SRAM read 8192 B in 16 consecutive access cycles\n";
+}
+
+// Four different rows, one request per bank. All four return paths are
+// active together. Check each payload, including zeroes past its end.
+void parallelBanks() {
+  Config cfg;
+  cfg.coreHz = cfg.nocHz;
+  Clock clk(cfg);
+  Port p(0, 2, cfg, clk);
+  constexpr unsigned stride = 512 + 128;
+  std::array<std::array<uint64_t, 16>, 4> data{};
+  for (unsigned bank = 0; bank < 4; ++bank) {
+    for (unsigned j = 0; j < 16; ++j)
+      data[bank][j] = bank * 100 + j + 1;
+    p.write(data[bank].data(), stride * bank, 128);
+  }
+  p.cmd = Command{.op = Send, .src = 3 * stride, .peer = 1, .length = 128};
+  for (unsigned cycle = 0;; ++cycle) {
+    require(cycle < 10, "DMA not issued");
+    Pins pins{};
+    auto s = p.model->step(p, pins, 0);
+    if (s.accepted)
+      p.cmd.reset();
+    clk.advance();
+    if (s.issue == Send)
+      break;
+  }
+  for (unsigned i = 0; i < 2; ++i) {
+    Transaction t{stride * i, 0, i + 1, i, 128, 0, stride * i, true};
+    p.live.emplace(t.txn, t);
+    p.hv[i].tx.push(clk.cores, t);
+  }
+  Packet read{};
+  read.kind = Bits<3>(Read);
+  read.source = Bits<32>(1);
+  read.dst = Bits<27>(2 * stride);
+  read.length = Bits<11>(128);
+  unsigned sent = 0;
+  for (unsigned i = 0; i < 10; ++i) {
+    Packet out{};
+    Pins pins{i == 0 ? &read : nullptr, &out};
+    auto s = p.model->step(p, pins, 0);
+    require(s.grants == (i == 0 ? (H | V | Rx | Dma) : 0u),
+            "disjoint requests did not issue together");
+    require(s.bankReads == (i == 1 ? 15u : 0u) && !s.bankWrites,
+            "unexpected bank access");
+    if (pins.sent) {
+      unsigned bank = out.kind.value() == Push ? 3 : 2;
+      require((bank == 3 || out.kind.value() == PacketKind::Data) &&
+                  !(sent & (1u << bank)) && out.length.value() == 128,
+              "invalid network reply");
+      for (unsigned j = 0; j < 128; ++j)
+        require(out.data.word(j) == (j < 16 ? data[bank][j] : 0),
+                "read leaked data from another bank");
+      sent |= 1u << bank;
+    }
+    clk.advance();
+    if (i == 3) {
+      for (unsigned lane = 0; lane < 2; ++lane) {
+        auto *reply = p.hv[lane].rx.front(clk.cores);
+        require(reply &&
+                    !std::memcmp(reply->data.data(), data[lane].data(), 128),
+                "incorrect parallel H/V read");
+      }
+    }
+  }
+  require(sent == 12, "missing RX or DMA output");
 }
 
 void blockedInjection() {
@@ -296,6 +405,80 @@ void blockedInjection() {
   require(replies == 1 && reads == 5, "TX lost or duplicated a packet");
 }
 
+// A remote read response must make progress even if local reads would
+// otherwise occupy the H/V return port every cycle.
+void sharedReturnPort() {
+  Config cfg;
+  cfg.depth = 32;
+  Clock clk(cfg);
+  Port p(0, 2, cfg, clk);
+  for (unsigned i = 1; i <= cfg.depth; ++i) {
+    Transaction read{0, 0, i, 0, 1, 0, 0, true};
+    p.live.emplace(i, read);
+    p.hv[0].tx.push(0, read);
+  }
+  p.live.emplace(33, Transaction{GlobalBase + Window, 0, 33, 1, 1, 1, 0, true});
+  Packet reply{};
+  reply.kind = Bits<3>(PacketKind::Data);
+  reply.txn = Bits<32>(33);
+  reply.length = Bits<11>(1);
+  reply.data = Bits<8192>(71);
+  bool accepted = false;
+  for (unsigned i = 0; i < 48; ++i) {
+    Pins pins{i >= 6 && !accepted ? &reply : nullptr, nullptr};
+    p.model->step(p, pins, 0);
+    accepted |= pins.accepted;
+    clk.advance();
+    if (i == 16)
+      require(accepted, "local reads starved the remote response");
+  }
+  auto *remote = p.hv[1].rx.front(clk.cores);
+  require(remote && remote->data[0] == 71 && p.hv[0].rx.occupied() == cfg.depth,
+          "shared return port lost a response");
+}
+
+// Stop network injection while accepting one Push per edge. The reply
+// FIFO has eight slots, including ACKs that are still in the SRAM pipeline.
+void replyCredits() {
+  Config cfg;
+  Clock clk(cfg);
+  Port p(0, 2, cfg, clk);
+  Packet t{}, out{};
+  t.source = Bits<32>(1);
+  t.length = Bits<11>(1);
+  t.enables = Bits<256>(1);
+  unsigned sent = 0, arrived = 0, acked = 0;
+  constexpr unsigned count = 48;
+  for (unsigned cycle = 0; cycle < 100; ++cycle) {
+    t.dst = Bits<27>(sent);
+    t.data = Bits<8192>(sent + 1);
+    t.txn = Bits<32>(sent);
+    Pins pins{sent < count ? &t : nullptr, cycle < 20 ? nullptr : &out};
+    auto s = p.model->step(p, pins, 0);
+    if (cycle < 20)
+      require(pins.accepted == (cycle < 8), "wrong reserved ACK capacity");
+    sent += pins.accepted;
+    if (s.incoming)
+      require(s.txn == s.dst && s.rxBytes == 1, "wrong write identity");
+    if (s.arrival) {
+      uint8_t value = 0;
+      p.read(&value, arrived, 1);
+      require(s.arrivalTxn == arrived && value == arrived + 1,
+              "arrival before matching write");
+      ++arrived;
+    }
+    if (pins.sent) {
+      require(out.kind.value() == DmaAck && out.txn.value() == acked &&
+                  acked < arrived,
+              "wrong ACK after backpressure");
+      ++acked;
+    }
+    clk.advance();
+  }
+  require(sent == count && arrived == count && acked == count,
+          "reply credits leaked");
+}
+
 void outOfOrder() {
   Config cfg;
   Clock clk(cfg);
@@ -326,9 +509,13 @@ void outOfOrder() {
 int main() try {
   cdc(false);
   cdc(true);
+  readBandwidth();
+  parallelBanks();
   outOfOrder();
   registerOnArrival();
   blockedInjection();
+  sharedReturnPort();
+  replyCredits();
   independentOutputs();
   transfers();
   std::cout << "PASS host CDC, out-of-order RX, strided DMA, SQ pressure, wake "

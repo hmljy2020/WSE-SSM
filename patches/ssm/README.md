@@ -28,7 +28,7 @@ SSM extension, including the declaration of `ExternalChannel`. The patch owns
 marker allocation, cancellation, issue gating, retirement, operand collection
 and writeback. The [SoC adapter](../../model/adapters/ssm/channel.hpp) interprets
 the WSE ABI. The [CU](../../model/wse/cu.py) controls admission, events and
-wakeup. Keep native SSM defects in the [validation log](../../docs/validation.md).
+wakeup. Keep native SSM defects in the [issue log](../../docs/issues/README.md).
 
 | Patch location under `TimingSim/` | Responsibility |
 | --- | --- |

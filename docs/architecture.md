@@ -1,6 +1,6 @@
 # WSE-SSM 双时钟架构与原生通信
 
-[构建和运行](../README.md) · [测试与已知问题](validation.md) · [补丁维护](../patches/ssm/README.md)
+[构建和运行](../README.md) · [回归与性能验证](validation.md) · [已知问题](issues/README.md) · [补丁维护](../patches/ssm/README.md)
 
 ## 1. 系统边界
 
@@ -12,9 +12,9 @@ flowchart TB
         ssm["SSM · ROB / Commit"] <-->|请求与应答| cu["CU · Command FIFO / SHA / SSA / Wait Table"]
         cu <-->|提交与状态| dma["DMA · SQ / TX / RX"]
         ssm <-->|H/V| hv["本地与远程地址分流"]
-        hv <-->|本地| arb["SRAM 仲裁与行控制"]
+        hv <-->|本地| arb["SRAM 仲裁与四路流水线"]
         dma <-->|读源和写目标| arb
-        arb <-->|行读写| mem["pyCircuit SRAM · 100 MiB"]
+        arb <-->|每 Bank 128 B/拍| mem["pyCircuit SRAM · 4 × 25 MiB"]
         arb -->|目标写入提交| cu
         hv <-->|远程| ni["Network Interface"]
         ni <-->|远端访存服务| arb
@@ -47,7 +47,7 @@ flowchart TB
 
 [拓扑生成器](../scripts/topology.py)产生 Mesh 接线和 BSP 归约树。[CMake](../cmake/CMakeLists.txt)声明各顶层的源文件和依赖，[编译脚本](../scripts/compile.py)分别运行 compile、link 和 emit。输出在 `build/rtl/{node,mesh-*,barrier-*}/` 下的 `gfir/` 和 `cpp/`。两个网格共用同一种 Node。未挂核的 Router 继续转发网络包。
 
-[ELF 和 PV 读写](../model/adapters/pycircuit/node.cpp)绑定到 Node 内同步 Memory 的真实字节。[绑定脚本](../scripts/bindings.py)在构建目录的 C++ bundle 上增加 `pv_rows()`，绑定依赖当前 pyCircuit 生成布局。升级编译器时需要复核绑定。PV 在 Node 求值之外执行，无需额外走时钟。SSM 的 Work/Xfer 先于当拍 Node，PV 先看到此前提交的内容。时序 H/V 和 DMA 经过 SRAM 仲裁。双时钟模式下没有第二份 host SRAM。
+[ELF 和 PV 读写](../model/adapters/pycircuit/node.cpp)绑定到 Node 内同步 Memory 的真实字节。[绑定脚本](../scripts/bindings.py)在构建目录的 C++ bundle 上增加 `pv_row(bank, row)`，按实例名绑定四个 Bank。升级编译器时需要复核绑定。PV 在 Node 求值之外执行，无需额外走时钟。SSM 的 Work/Xfer 先于当拍 Node，PV 先看到此前提交的内容。时序 H/V 和 DMA 经过 SRAM 仲裁。双时钟模式下没有第二份 host SRAM。
 
 ## 3. 通用指令握手
 
@@ -89,20 +89,40 @@ WriteNotify 的前两个操作数各用低 32 位表示本地字节地址，高 
 | tick | 日志 | 状态由谁推进 |
 | ---: | --- | --- |
 | 1640 → 1680 | 核 1 `accept=6` → `issue=6` | CU 先预留 SPR，再登记订阅。POST 到此无需应答 |
-| 3880 → 3920 | 核 1 `accept=7` → `issue=7` | Wait 进入线程 0 的等待项，命令 FIFO 可以继续出队 |
-| 7120 → 7200 | 核 0 `issue=9` → `complete=9 result=0` → `resume=9` | DMA 分配 TransID 0，CU 返回编号，SSM 接收结果 |
-| 7320 → 7640 | `tx` → `inject` → `eject` → `rx` | 两端 Bridge 和 Mesh 传输该分片 |
-| 7680 → 7760 | 核 1 `write` 4 B、61 B → `arrival=0` | SRAM 跨行写入，RxEngine 确认事务 0 的分片已全部提交，向 CU 送一次通知 |
-| 7840 → 7920 | 核 1 `wake` → `complete=7 result=2` → `resume=7` | CU 消费 SPR 2，经应答 FIFO 返回，SSM 接收结果 |
-| 8120 | 核 0 `ack=0` | SQ 回收事务 0 的在途槽 |
+| 1960 → 2000 | 核 1 `accept=7` → `issue=7` | Wait 进入线程 0 的等待项，命令 FIFO 可以继续出队 |
+| 3760 → 3840 | 核 0 `issue=9` → `complete=9 result=0` → `resume=9` | DMA 分配 TransID 0，CU 返回编号，SSM 接收结果 |
+| 3960 → 4360 | `tx` → `inject` → `eject` → `rx` | 两端 Bridge 和 Mesh 传输该分片 |
+| 4400、4440 → 4520 | 核 1 `write` 4 B、61 B → `arrival=0` | SRAM 跨行写入，RxEngine 确认事务 0 的分片已全部提交，向 CU 送一次通知 |
+| 4640 → 4720 | 核 1 `wake` → `complete=7 result=2` → `resume=7` | CU 消费 SPR 2，经应答 FIFO 返回，SSM 接收结果 |
+| 4960 | 核 0 `ack=0` | SQ 回收事务 0 的在途槽 |
 
 由此可以分别定位源核取得编号、目标核解除等待、源端回收槽位三个时刻。
 
 ## 5. 数据通路与时钟
 
-每节点 `ac.sync_mem` 共 102400 行，每行 1024 B，即 100 MiB。H/V 每条通道单次 1 至 256 B，入口预留返回容量。每个 Core 沿从 H、V、网络接收和 DMA 读源中轮转选择可服务的请求。单个事务依次经历选择、行访问、同步读捕获（仅读取）和完成。跨行逐段执行，写掩码按字节处理。控制器未做每拍接收一整行的流水化。双时钟的 `--latency` 按 Core 周期设置 H/V 入口延迟。
+### 4 Bank SRAM
 
-本地地址和指向本节点的全局地址直接进入 SRAM。远程 H/V 沿用 GlobalBase 和 Window，RREQ、WDAT 和 RDAT、WRSP 都经过 Mesh。TX 队列 4 项，返回队列 8 项，按包轮转。TX 无空位时远程请求让出仲裁，网络请求在开始服务前检查返回空间。RX 与 TX 之间仍共享物理路由资源，尚无独立虚通道或全网无死锁证明。
+每个节点的 [SRAM](../model/wse/sram.py) 包含四个独立的 `ac.sync_mem`，每个 Bank 有 204800 行，每行 128 B，合计 100 MiB。按字节地址每 128 B 交织，Bank 编号为 `(addr >> 7) & 3`，行号为 `addr >> 9`，行内偏移为 `addr & 127`。连续四个 Bank 的同一行组成 512 B 条带。PV、H/V、RX 和 DMA 共享这套映射和存储。
+
+每个 Bank 每个 Core 周期可读一行或做一次字节掩码写。四个 Bank 全部读时，单向峰值为 **512 B/拍**，在 1.65 GHz 下为 **844.8 GB/s**。同拍可以在不同 Bank 上读写，写入会占用对应 Bank 的访问机会。H/V 单笔 1 至 256 B，入口预留返回容量。`--latency` 仅设置 H/V 入口延迟。[CoreWrapper 的每拍请求数](issues/corewrapper-bandwidth.md)仍限制单核 TLOAD 吞吐。
+
+[Node](../model/wse/node.py) 为 H、V、网络接收和 DMA 读源各保留一条流水线。仲裁器轮转选出优先请求，再按 H、V、RX、DMA 的顺序接纳与已选 Bank 集合无交集的请求。每个 Bank 可独立选择请求和行号。四个请求各访问一个不同的 Bank 时可同拍获准，发生冲突的请求留在入口。DMA 在获得授权后才推进分片位置。
+
+下表以一次不跨 512 B 条带的本地访问为例。
+
+| Core 沿 | 动作 |
+| --- | --- |
+| N | 仲裁授权，锁存请求 |
+| N+1 | Access 发出同步读或执行字节掩码写，下一笔请求可同时获准 |
+| N+2 | Capture 取得同步读结果并对齐，写请求携带完成信息通过 |
+| N+3 | Finish 按序交付读数据或写完成。Push 在这里统计已写分片，事务完整才产生 Arrival 和 ACK |
+| N+4 | 本地 H/V 应答对 SSM 可见 |
+
+跨条带请求独占连续访问周期，每拍处理当前条带的剩余部分，最后一段访问时可为下一拍重新仲裁。对齐的 1024 B DMA 分片占两拍，非对齐时占三拍。每多一段，完成推迟一拍。读数据按已用字节数拼接并清除请求范围外的内容，写掩码与数据同步移位。NoC 分片大小维持 1024 B 上限，跨条带不会增加包数。排空检查覆盖四条流水线的全部级。`summary.json` 的 `sram_rows` 按实际访问的 128 B Bank 行计数，包括部分读写。
+
+### 网络接口与跨域传输
+
+本地地址和指向本节点的全局地址直接进入 SRAM。远程 H/V 沿用 GlobalBase 和 Window，RREQ、WDAT 和 RDAT、WRSP 都经过 Mesh。[NI](../model/wse/ni.py) 的 TX 队列 4 项，返回队列 8 项，按包轮转。授权时就预留目标队列的容量，发包出队时归还。Push 分片若未触发事务完成，在 Finish 释放预留的 ACK 容量。远程 H/V 请求与 DMA 共用 TX 写口，网络返回与本地 H/V 完成共用应答通路。旁路包单独授权，H/V 本地访问可以同拍返回。冲突时在途请求优先，控制器暂缓补入占用同一输出的新请求，让等待的旁路流量得到服务。RX 与 TX 之间仍共享物理路由资源，尚无独立虚通道或全网无死锁证明。
 
 [NetworkBridge](../model/system/network_bridge.hpp)每节点维护 TX、RX 两个有界 FIFO。默认各 4 项，两级同步。写端握手占槽后，数据从严格晚于写入时刻的第 S 个读域沿起可见。读走后，信用从严格晚于读出时刻的第 S 个写域沿起可复用。Core 1.65 GHz 和 NoC 2 GHz 对应 40 和 33 tick，零相位时 TX 在 tick 0 写入，最早 tick 66 读走，tick 120 归还槽位。每方向 Link 按 64 B/NoC 拍序列化，1 KiB 每跳占 16 拍。Bridge 不重复收取序列化时间。
 

@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser
 
-from asm import exchange, ffn, kv, ring, roundtrip
+from asm import exchange, ffn, kv, mla, ring, roundtrip
 import reference
 from runner import simulate
 
@@ -27,6 +27,16 @@ def main():
     )
     workload.add_argument("--ring", action="store_true")
     workload.add_argument("--ffn", action="store_true")
+    workload.add_argument(
+        "--mla",
+        nargs="?",
+        const="tree",
+        choices=("tree", "overlap", "ring"),
+        help="40-core DeepSeek-V3 wkv_a projection (default: tree)",
+    )
+    workload.add_argument(
+        "--mla-serial", action="store_true", help="wait before the next MLA matmul"
+    )
     workload.add_argument("--kv", action="store_true", help="40-core KV projection")
     parser.add_argument(
         "--mesh-5x8", action="store_true", help="use 40 cores for FFN or Ring"
@@ -55,7 +65,20 @@ def main():
 
     rows, cols = (5, 8) if args.mesh_5x8 else (3, 3)
     count = rows * cols
-    if args.kv:
+    if args.mla or args.mla_serial:
+        schedule = "serial" if args.mla_serial else args.mla
+        rotations = {"tree": 0, "overlap": 1, "ring": 6, "serial": 6}[schedule]
+        edges = 8 * rotations + 7
+        data, received, result = simulate(
+            args,
+            "mla" if schedule == "ring" else f"mla-{schedule}",
+            mla.images(schedule),
+            edges * (4 * 8 + 4),
+            lambda node: mla.ops(node, schedule),
+            descriptors=5 * edges,
+        )
+        reference.mla(data, received, result, rotations)
+    elif args.kv:
         case = "kv-40-large" if args.large else "kv-40"
         data, received, result = simulate(
             args,

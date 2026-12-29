@@ -1,10 +1,10 @@
-"""Render NoC logs as self-contained HTML and Perfetto trace events."""
+"""Render NoC and optional gfsim core traces as self-contained HTML and Perfetto trace events."""
 
+from argparse import ArgumentParser
 from collections import defaultdict, deque
 from html import escape
 from json import dumps, loads
 from pathlib import Path
-from sys import argv
 
 OPS = {6: "Subscribe", 7: "Wait", 8: "WaitAny", 9: "WriteNotify", 12: "BSP"}
 STAGES = {
@@ -23,10 +23,26 @@ STAGES = {
 }
 
 
-def intervals(path):
+UNITS = {
+    "SPE": "#647892",
+    "TLSU Load": "#16869a",
+    "TLSU Store": "#076175",
+    "Cube": "#5475cf",
+    "Cube MAD": "#203d94",
+    "Vector": "#9960c3",
+    "Vector FMA": "#693693",
+    "Send": "#d77722",
+    "Receive": "#17906c",
+    "Wait": "#c4464f",
+    "BSP": "#9158b4",
+}
+
+
+def intervals(path, *, compact=False):
     """Pair fragments in XY delivery order. CU wakeups share a response FIFO."""
     fifo = defaultdict(deque)
     active, blocked = {}, {}
+    transfers = {}
     for line in path.read_text().splitlines():
         tick, node, event, *rest = line.split()
         t = int(tick)
@@ -74,10 +90,17 @@ def intervals(path):
             fifo["tx", packet].append(t)
         elif k == "inject":
             dest = d["peer"]
+            if compact:
+                transfers.setdefault(packet, (t, dest, None))
             yield i, 2, "TX CDC", fifo["tx", packet].popleft(), t, f"ID {v} → {dest}"
             fifo["mesh", i, dest, v].append(t)
         elif k == "eject":
             src = d["from"]
+            if compact:
+                start, dest, _ = transfers[src, v]
+                if dest != i:
+                    raise ValueError("transfer changed destination")
+                transfers[src, v] = start, dest, t
             yield src, 3, "Mesh", fifo[
                 "mesh", src, i, v
             ].popleft(), t, f"ID {v} · {src} → {i}"
@@ -92,19 +115,94 @@ def intervals(path):
             ], t, f"ID {d['txn']} · {v:#x} · {d['bytes']} B"
             active["write", i] = t
         elif k in ("arrival", "ack"):
+            if compact and k == "ack":
+                start, dest, end = transfers.pop(packet)
+                if end is None:
+                    raise ValueError("ACK before delivery")
+                # One Mesh window per descriptor, mirrored at both endpoints.
+                detail = f"{i} → {dest} · ID {v}"
+                yield i, 2, "Send", start, end, detail
+                yield dest, 4, "Receive", start, end, detail
             yield i, 4 if k == "arrival" else 2, (
                 "Arrival" if k == "arrival" else "ACK"
             ), t, t, f"ID {v}"
     waiting = any(k[0] != "write" for k in active)
-    if blocked or waiting or any(fifo.values()):
+    if transfers or blocked or waiting or any(fifo.values()):
         raise ValueError(f"incomplete communication trace in {path}")
 
 
-def render(folder, stats):
-    spans = list(intervals(folder / "noc.log"))
+def core_spans(file, node, period, phase):
+    events = loads(file.read_bytes())["traceEvents"]
+    lanes = {
+        (e["pid"], e["tid"]): e["args"]["name"]
+        for e in events
+        if e["ph"] == "M" and e["name"] == "thread_name"
+    }
+    counts = defaultdict(int)
+    labels = list(UNITS)
+    scalar = []
+    for e in events:
+        if e["ph"] != "X":
+            continue
+        track = lanes[e["pid"], e["tid"]]
+        if track.startswith("TLSU_") and "_LOAD_" in track:
+            unit = "TLSU Load"
+        elif track.startswith("TLSU_") and "_STORE_" in track:
+            unit = "TLSU Store"
+        elif track.startswith("CUBE_") and "_BUF" in track:
+            unit = "Cube"
+        elif track == "Cube_MAD_View":
+            unit = "Cube MAD"
+        elif track.startswith("VECTOR_") and "_SLOT" in track:
+            unit = "Vector"
+        elif track.startswith("VECTOR_") and track.endswith("_FMA"):
+            unit = "Vector FMA"
+        elif track.startswith("SPE_") and "_TID" in track:
+            unit = "SPE"
+        else:
+            continue
+        # BeginCycle increments SSM's cycle before the first Work.
+        a = phase + (e["ts"] - 1) * period
+        b = a + e["dur"] * period
+        counts[unit] += 1
+        if unit == "SPE":
+            scalar.append((a, b))
+        else:
+            yield node["core"], labels.index(unit), unit, a, b, e["name"]
+    if (
+        counts["Cube"],
+        counts["Vector"],
+        counts["TLSU Load"] + counts["TLSU Store"],
+    ) != (node["cube"], node["vector"], node["tlsu"]):
+        raise ValueError(f"{file} does not match the core PMU")
+    # Scalar block lifetimes can overlap heavily. Show their union.
+    runs = []
+    for a, b in sorted(scalar):
+        if runs and a <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], b)
+        else:
+            runs.append([a, b])
+    for a, b in runs:
+        yield node["core"], labels.index("SPE"), "SPE", a, b, "Scalar blocks"
+
+
+def render(folder, stats, core_traces=None):
+    spans = list(intervals(folder / "noc.log", compact=core_traces is not None))
     period = stats["core_period"]
     scale = 1e6 / (period * stats["core_hz"])
     labels = ["CU", "Wait / BSP", "DMA / TX", "Mesh", "RX / SRAM"]
+    colors = STAGES
+    note = "只展示通信。空白区不代表核空闲。"
+    if core_traces is not None:
+        labels = list(UNITS)
+        colors = UNITS
+        note = "收发两端显示同一传输从首包注入到末包离网的窗口。SPE 合并重叠的标量块。"
+        spans = [
+            (i, labels.index(k), k, a, b, d) for i, _, k, a, b, d in spans if k in UNITS
+        ]
+        for node in stats["cores"]:
+            path = core_traces / f"core{node['core']}.json"
+            spans.extend(core_spans(path, node, period, stats["core_phase"]))
     # Overlapping packets and threads get distinct sub-lanes in both exports.
     ends = defaultdict(list)
     rows = []
@@ -152,14 +250,18 @@ def render(folder, stats):
     title = escape(f"{case.name} · {stats['backend']}")
     unit = "Core cycle"
     data = dict(
-        period=period, end=stats["ticks"], tracks=tracks, rows=rows, colors=STAGES
+        period=period, end=stats["ticks"], tracks=tracks, rows=rows, colors=colors
     )
     text = HTML.replace("@TITLE@", title).replace(
         "@DATA@", dumps(data, ensure_ascii=False)
     )
-    text = text.replace("@UNIT@", unit).replace(
-        "@SUMMARY@",
-        f"{len(stats['cores'])} nodes　{stats['core_cycles']:,} {unit}s　{stats['tiles']:,} tiles　{stats['payload_bytes']:,} B　{stats['arrivals']:,} arrivals",
+    text = (
+        text.replace("@NOTE@", note)
+        .replace("@UNIT@", unit)
+        .replace(
+            "@SUMMARY@",
+            f"{len(stats['cores'])} nodes　{stats['core_cycles']:,} {unit}s　{stats['tiles']:,} tiles　{stats['payload_bytes']:,} B　{stats['arrivals']:,} arrivals",
+        )
     )
     (folder / "swimlanes.html").write_text(text)
 
@@ -176,9 +278,9 @@ main{position:relative;overflow:auto;background:white;margin:0 20px;border:1px s
 #axis span,#plot,i{position:absolute}#axis span{top:5px}#plot{top:25px;left:134px}
 i{height:15px;min-width:2px;border-radius:2px;cursor:crosshair}i:hover{outline:2px solid #163547;z-index:1}
 #tip{font:13px monospace;color:#105b67}button,select{padding:4px 8px}
-</style><header><h2>@TITLE@</h2>@SUMMARY@　<small>只展示通信。空白区不代表核空闲。数值校验见测试结果。</small>
+</style><header><h2>@TITLE@</h2>@SUMMARY@　<small>@NOTE@数值校验见测试结果。</small>
 <div id="legend"></div><nav>@UNIT@　<select id="filter"><option value="-1">所有节点</option></select>
-<button id="fit">全部时间</button><button id="focus">通信区间</button>缩放<input type="range" id="zoom" min="0" max="8" step=".25" value="0">
+<button id="fit">全部时间</button><button id="focus">活动区间</button>缩放<input type="range" id="zoom" min="0" max="8" step=".25" value="0">
 <span id="tip">悬停查看起止拍和事务</span></nav></header>
 <main><div id="area"><div id="axis"></div><div id="labels"></div><div id="plot"></div></div></main>
 <script>
@@ -213,5 +315,13 @@ window.onresize=paint;paint();
 </script></html>"""
 
 if __name__ == "__main__":
-    for folder in map(Path, argv[1:]):
-        render(folder, loads((folder / "summary.json").read_text()))
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("folders", nargs="+", type=Path)
+    parser.add_argument(
+        "--core-traces", type=Path, help="matching gfsim core<N>.json directory"
+    )
+    args = parser.parse_args()
+    if args.core_traces and len(args.folders) != 1:
+        parser.error("use --core-traces with a single run")
+    for folder in args.folders:
+        render(folder, loads((folder / "summary.json").read_text()), args.core_traces)

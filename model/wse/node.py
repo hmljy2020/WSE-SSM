@@ -1,13 +1,14 @@
 """Core-clock endpoint. Compose the CU, DMA engines, network port and SRAM."""
 
 import pycircuit as ac
-from wse.sram import Arbiter, SramController, H, V, RX, DMA
+from wse.sram import Arbiter, Pipeline, SramController, demand, H, V, RX, DMA
 from wse.command import Command, Response
 from wse.cu import CU, Control
-from wse.dma import SubmissionQueue, TxEngine, RxEngine
+from wse.dma import SubmissionQueue, TxEngine, RxEngine, idle_fragment
 from wse.ni import (
     NetworkInterface,
     address,
+    response,
     local,
     PUSH,
     READ,
@@ -39,14 +40,19 @@ class Outputs:
 
 @ac.struct
 class Status:
-    port: ac.u3
-    reply: Tile
-    grant: ac.u11
+    grants: ac.u4
+    bank_reads: ac.u4
+    bank_writes: ac.u4
+    reply_h: Tile
+    reply_v: Tile
+    rx_bytes: ac.u11
     dst: ac.u27
     incoming: ac.u1
     arrival: ac.u1
     dma: ac.u1
     txn: ac.u32
+    source_txn: ac.u32
+    arrival_txn: ac.u32
     busy: ac.u1
 
 
@@ -58,7 +64,11 @@ def NodeDUT(p: Inputs) -> tuple[Control, Outputs, Status]:
     rx = RxEngine()
     ni = NetworkInterface()
     arbiter = Arbiter()
-    memory = SramController()
+    h = Pipeline()
+    v = Pipeline()
+    receive = Pipeline()
+    source = Pipeline()
+    memory = SramController(h, v, receive, source)
 
     @ac.rule
     def output() -> Outputs:
@@ -74,63 +84,100 @@ def NodeDUT(p: Inputs) -> tuple[Control, Outputs, Status]:
     @ac.rule
     def service() -> Status:
         status = Status()
-        busy = memory.busy()
-        queued = ni.busy()
-        status.busy = busy | queued
-        if busy:
-            beat = memory.service()
-            t = beat.packet
-            status.grant = beat.count
-            status.dst = beat.addr
-            status.txn = t.txn
-            status.incoming = (beat.count != 0) & (beat.port == RX) & (t.kind == PUSH)
-            if beat.done:
-                if beat.port == DMA:
-                    ni.send(t)
-                elif t.kind == PUSH:
-                    complete = rx.committed(t)
-                    if complete:
-                        cu.notify(t.counter)
-                        status.arrival = 1
-                        ack = address(t, t.source, p.wide)
-                        ack.kind = DMA_ACK
-                        ack.length = 1
-                        ni.respond(ack)
+        status.busy = h.busy() | v.busy() | receive.busy() | source.busy() | ni.busy()
+        status.reply_h = response(h.retire())
+        status.reply_v = response(v.retire())
+        outgoing = source.retire()
+        t = receive.retire()
+        activity = memory.advance()
+        status.bank_reads = activity.reads
+        status.bank_writes = activity.writes
+        status.rx_bytes = activity.rx.count
+        status.dst = activity.rx.addr
+        status.txn = activity.rx.packet.txn
+        status.incoming = (activity.rx.count != 0) & (activity.rx.packet.kind == PUSH)
+
+        # Only the RX pipeline generates network replies or notifications.
+        if t.length != 0:
+            if t.kind == PUSH:
+                complete = rx.committed(t)
+                if complete:
+                    cu.notify(t.counter)
+                    status.arrival = 1
+                    status.arrival_txn = t.txn
+                    ack = address(t, t.source, p.wide)
+                    ack.kind = DMA_ACK
+                    ack.length = 1
+                    ni.respond(ack)
                 else:
-                    back = address(t, t.source, p.wide)
-                    back.kind = DATA if t.kind == READ else WRITE_ACK
-                    if t.source == p.node:
-                        status.reply = back
-                    else:
-                        ni.respond(back)
-        else:
-            # Grant only requests whose eventual output has space.
+                    ni.cancel_reply()
+            else:
+                ni.respond(address(response(t), t.source, p.wide))
+
+        if ~activity.replay:
             space = ni.space()
-            h = (p.h.length != 0) & (local(p.h, p.node, p.wide) | space)
-            v = (p.v.length != 0) & (local(p.v, p.node, p.wide) | space)
+            h_local = local(p.h, p.node, p.wide)
+            v_local = local(p.v, p.node, p.wide)
+            h_valid = p.h.length != 0
+            v_valid = p.v.length != 0
             incoming = ni.can_receive(p.incoming)
-            dma = sq.valid()
-            port = arbiter.grant(h, v, incoming, dma & space)
-            status.port = port
-            if port == DMA:
-                piece = tx.next_fragment(p.node)
-                memory.start(port, piece.packet, piece.src)
+            returning = (p.incoming.kind == DATA) | (p.incoming.kind == WRITE_ACK)
+
+            # Bypass packets use the shared TX or reply path, so issue
+            # them alone. Give a waiting bypass a gap in retiring traffic.
+            replying = (status.reply_h.length != 0) | (status.reply_v.length != 0)
+            wait_reply = incoming & returning & replying
+            sending = outgoing.length != 0
+            wait_tx = ((h_valid & ~h_local) | (v_valid & ~v_local)) & sending
+            bypass = space & ~sending
+            hm: ac.u4 = 0
+            vm: ac.u4 = 0
+            rm: ac.u4 = 0
+            dm: ac.u4 = 0
+            if h_valid & (~wait_reply if h_local else bypass):
+                hm = demand(p.h.dst, p.h.length) if h_local else 15
+            if v_valid & (~wait_reply if v_local else bypass):
+                vm = demand(p.v.dst, p.v.length) if v_local else 15
+            if incoming & ~wait_reply:
+                rm = (
+                    15
+                    if p.incoming.kind >= DATA
+                    else demand(p.incoming.dst, p.incoming.length)
+                )
+            piece = idle_fragment()
+            dma_valid = sq.valid()
+            if dma_valid & space & ~wait_tx:
+                piece = tx.preview(p.node)
+                dm = demand(piece.src, piece.packet.length)
+            grants = arbiter.grant(hm, vm, rm, dm)
+            status.grants = grants
+            if (grants & DMA) != 0:
+                tx.consume(piece)
+                ni.reserve_tx()
+                source.start(piece.packet, piece.src, 1)
                 status.dma = 1
-                status.txn = piece.packet.txn
-            elif port == RX:
+                status.source_txn = piece.packet.txn
+            if (grants & RX) != 0:
                 packet = p.incoming
                 if packet.kind == DMA_ACK:
                     sq.ack(packet.txn)
                 elif packet.kind >= DATA:
-                    status.reply = packet
+                    if packet.dst[7]:
+                        status.reply_v = packet
+                    else:
+                        status.reply_h = packet
                 else:
-                    memory.start(port, packet, packet.dst)
-            elif (port == H) | (port == V):
-                request = p.h if port == H else p.v
-                if local(request, p.node, p.wide):
-                    memory.start(port, request, request.dst)
-                else:
-                    ni.send(request)
+                    ni.reserve_reply()
+                    receive.start(packet, packet.dst, packet.kind == READ)
+            if ((grants & H) != 0) & h_local:
+                h.start(p.h, p.h.dst, p.h.kind == READ)
+            if ((grants & V) != 0) & v_local:
+                v.start(p.v, p.v.dst, p.v.kind == READ)
+            if (((grants & H) != 0) & ~h_local) | (((grants & V) != 0) & ~v_local):
+                ni.reserve_tx()
+                outgoing = p.h if (grants & H) != 0 else p.v
+        if outgoing.length != 0:
+            ni.send(outgoing)
         return status
 
     return control, output, service
