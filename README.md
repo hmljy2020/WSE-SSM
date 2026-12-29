@@ -1,8 +1,10 @@
 # WSE-SSM
 
+[接入架构图](docs/architecture.md) · [接口与时间语义](docs/protocol.md) · [验证记录](docs/validation.md)
+
 独立的多核联合仿真工程。每个节点运行一颗原生 SuperScalarModel 核，pyCircuit 生成路由器、链路、写回行控制、通知和 BSP。默认核频率 1.65 GHz，NoC 频率 2 GHz。可选 3×3 和 5×8 网格，节点支持 1 或 4 个硬件线程。
 
-**当前可用范围**　功能版可校验 40 核 FFN 和 40 核 × 4 PE 的 KV 投影。时序版可校验跨行往返和四 PE 数据交换。原生时序核的矩阵乘、已预热接收区的再次读取仍有可复现的数值差异。详见[验证记录](docs/validation.md)与[接口约定](docs/protocol.md)。
+**当前可用范围**　功能版可校验 40 核 FFN 和 40 核 × 4 PE 的 KV 投影。时序版可校验跨行往返和四 PE 数据交换。原生时序核的矩阵乘、已预热接收区的再次读取仍有可复现的数值差异。
 
 ## 构建
 
