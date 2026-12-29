@@ -1,12 +1,27 @@
 # WSE-SSM
 
-[接入架构图](docs/architecture.md) · [接口与时间语义](docs/protocol.md) · [验证记录](docs/validation.md)
+[接入架构图](docs/architecture.md) · [接口与时间语义](docs/protocol.md) · [验证记录](docs/validation.md) · [堆叠 SRAM 研究提案](docs/stacked-sram-latency-and-sl2.md)
 
 独立的多核联合仿真工程。每个节点运行一颗原生 SuperScalarModel 核，pyCircuit 生成路由器、链路、写回行控制、通知和 BSP。默认核频率 1.65 GHz，NoC 频率 2 GHz。可选 3×3 和 5×8 网格，节点支持 1 或 4 个硬件线程。
 
 **当前可用范围**　功能版可校验 40 核 FFN 和 40 核 × 4 PE 的 KV 投影。时序版可校验跨行往返和四 PE 数据交换。原生时序核的矩阵乘、已预热接收区的再次读取仍有可复现的数值差异。
 
+## GFSIM 泳道图
+
+[下载交互式泳道图、Perfetto 文件和完整追踪包](https://github.com/hmljy2020/WSE-SSM/releases/tag/gfsim-traces-20261229)。HTML 文件可下载后在本地浏览器打开，无需编译模型。
+
+| 负载 | 核周期 | NoC 周期 | 跨核数据 |
+| --- | ---: | ---: | ---: |
+| [40 核 DeepSeek KV 投影](docs/swimlanes/ds-kv-5x8.png) · [根核各线程](docs/swimlanes/ds-kv-core0.png) | 16,733 | 20,282 | 624 KiB |
+| [9 核 FFN](docs/swimlanes/ffn-pipeline.png) | 1,894 | 2,295 | 36 KiB |
+
+两次时序运行均完成通信，数值校验均未通过。泳道图用于诊断，包含当前通信控制和轮询开销。详见[已知问题](docs/validation.md#保留的失败诊断)。
+
+![5×8 Mesh 上的 KV 投影与树形归约](docs/swimlanes/ds-kv-5x8.png)
+
 ## 构建
+
+完整构建需要 [LinxISA/SuperScalarModel](https://github.com/LinxISA/SuperScalarModel) 私有仓库的读取权限。主仓库可公开克隆，未获得子模块权限时仍可查看文档和泳道图、运行 `python3 scripts/generate.py --check` 校验 ELF。
 
 从本仓库根目录执行。依赖 Linux 小端主机、Git、Bash、CMake 3.25+、Ninja、Python 3.11+、C++20 和带 MLIR 的 LLVM 22.1.8 开发环境。LLVM 与 MLIR 使用同一套安装，按 [pyCircuit 安装说明](external/pyCircuit/docs/getting-started/installation.md)准备依赖。确认 C++ 标准库支持 `std::barrier` 和 `std::jthread`。
 
