@@ -119,29 +119,33 @@ def transfer(op, base, layout, binding, rows, cols):
     )
 
 
-def tload(base, layout=ND_TO_M16, *, rows=16, cols=16, four_pe=False):
-    # Allocate whole 128-byte FP32 cells, including partial edge cells.
+def tload(base, layout=ND_TO_M16, *, rows=16, cols=16, four_pe=False, fp8=False):
+    # A 128-byte cell spans 16 rows (M16) or 8 columns (N8).
+    size = 1 if fp8 else 4
     if layout == ND_TO_N8:
-        capacity = ((rows + 3) // 4) * ((cols + 7) // 8) * 128
+        capacity = ((rows * size + 15) // 16) * ((cols + 7) // 8) * 128
     elif layout == ND_TO_M16:
-        capacity = ((cols + 1) // 2) * 128
+        capacity = ((cols * size + 7) // 8) * 128
     else:
-        capacity = rows * cols * 4
+        capacity = rows * cols * size
     binding = iot(0x00086013, four_pe, capacity)  # -> T
-    return transfer(0x08011181, base, layout, binding, rows, cols)
+    op = 0x38011181 if fp8 else 0x08011181
+    return transfer(op, base, layout, binding, rows, cols)
 
 
-def tstore(base, *, cube=False, rows=16, cols=16, four_pe=False):
+def tstore(base, *, cube=False, rows=16, cols=16, four_pe=False, fp8=False):
     # Read the newest U (matrix) or T (vector) result.
     binding = iot(0x01085013 if cube else 0x00085013, four_pe)
-    return transfer(0x08111181, base, M16_TO_ND, binding, rows, cols)
+    op = 0x38111181 if fp8 else 0x08111181
+    return transfer(op, base, M16_TO_ND, binding, rows, cols)
 
 
-def tmatmul(m=16, n=16, k=16, *, four_pe=False):
+def tmatmul(m=16, n=16, k=16, *, four_pe=False, fp8=False):
+    # BSTART selects A and B.DATR selects B. Both paths accumulate in FP32.
     return pack(
         "<8I",
-        0x08031181,  # TMATMUL.F32
-        0x00101023,  # B.DATR FP32
+        0x38031181 if fp8 else 0x08031181,
+        0x00701023 if fp8 else 0x00101023,
         0x00002023,  # B.FPATR no conversion
         dim(0, m),
         dim(1, n),
@@ -172,9 +176,16 @@ def tadd(cols=16, *, rows=16, four_pe=False, sources=(T1, T0), to_u=False):
     )
 
 
-def trelu():
+def trelu(cols=16):
     # TRELU.F32 on the latest cube output, U#0 -> T.
-    return pack("<6I", 0x09719181, dim(0, 16), dim(1, 16), dim(2, 16), 0x010A5213, 1)
+    binding = iot(0x01085013, False, 16 * cols * 4)
+    return pack("<6I", 0x09719181, dim(0, cols), dim(1, 16), dim(2, cols), binding, 1)
+
+
+def tcvt_e4m3(cols):
+    # TCVT.F32 -> E4M3, saturating. M16 inherits its pitch from the source.
+    binding = iot(0x00085013, False, 16 * cols)
+    return pack("<6I", 0x09B19181, 0x1C701023, dim(0, cols), dim(1, 16), binding, 1)
 
 
 def per_pe(rd, base, shift):

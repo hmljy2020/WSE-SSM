@@ -6,12 +6,14 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 int main(int argc, char **argv) try {
-  if (argc != 4)
+  const bool wide = argc == 5 && std::string_view(argv[4]) == "--fp8";
+  if (argc != 4 && !wide)
     throw std::runtime_error(
-        "usage: wse-native-matmul code.bin inputs.bin result.bin");
+        "usage: wse-native-matmul code.bin inputs.bin result.bin [--fp8]");
 
   core_segment_t segments[2];
   segments[0].addr = 0x1000;
@@ -50,11 +52,11 @@ int main(int argc, char **argv) try {
       soc.sent_reqs() != soc.recv_resps())
     throw std::runtime_error("loopback memory did not drain");
 
-  char result[16 * 16 * 4];
-  if (!soc.pv_read(result, 0x21000, sizeof result))
+  std::vector<char> result(16 * (wide ? 128 : 16) * 4);
+  if (!soc.pv_read(result.data(), 0x21000, result.size()))
     throw std::runtime_error("cannot read product");
   std::ofstream file(argv[3], std::ios::binary);
-  file.write(result, sizeof result);
+  file.write(result.data(), result.size());
   file.close();
   if (!file)
     throw std::runtime_error("cannot save product");

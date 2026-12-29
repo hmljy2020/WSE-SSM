@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser
 
-from asm import exchange, ffn, kv, mla, ring, roundtrip
+from asm import exchange, ffn, ffn_fp8, kv, mla, ring, roundtrip
 import reference
 from runner import simulate
 
@@ -27,6 +27,9 @@ def main():
     )
     workload.add_argument("--ring", action="store_true")
     workload.add_argument("--ffn", action="store_true")
+    workload.add_argument(
+        "--ffn-fp8", action="store_true", help="40-core E4M3 FFN, 1280 -> 5120 -> 1280"
+    )
     workload.add_argument(
         "--mla",
         nargs="?",
@@ -90,6 +93,17 @@ def main():
             descriptors=39 if args.large else 624,
         )
         reference.kv(data, received, result)
+    elif args.ffn_fp8:
+        sends = (ffn_fp8.NODES - 1) * ffn_fp8.PANELS
+        data, received, result = simulate(
+            args,
+            "ffn-fp8-40",
+            ffn_fp8.images(),
+            sends * (ffn_fp8.TILE // 1024),
+            ffn_fp8.ops,
+            descriptors=sends,
+        )
+        reference.ffn_fp8(data, received, result)
     elif args.ffn:
         rounds = rows + cols - 2
         ops = (2, 1 + rounds, 7 + 3 * rounds)

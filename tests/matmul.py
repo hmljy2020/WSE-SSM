@@ -10,7 +10,8 @@ from subprocess import run
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = Path(environ.get("WSE_BUILD", ROOT / "build"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from asm import blockisa as isa, ffn  # noqa: E402
+from asm import blockisa as isa, ffn, ffn_fp8  # noqa: E402
+from reference import fp32, fp8_operands, multiply  # noqa: E402
 
 X, UP, OUTPUT = 0x20400, 0x20800, 0x21000
 TILE = 16 * 16 * 4
@@ -47,43 +48,68 @@ def reference(data):
     return pack("<256f", *values)
 
 
+def fp8_case():
+    # Keep the runner's fixed output address. Relocate both input panels
+    # above the full 8 KiB result without changing any input bytes.
+    f = ffn_fp8
+    image = isa.initial_data(f.images()[0])
+    x, w = 0x24000, 0x25000
+    a = image[: f.ACT]
+    b = image[f.UP - isa.SRC : f.UP - isa.SRC + f.WEIGHT]
+    data = b"\xa5" * (x - X) + a.ljust(w - x, b"\xa5") + b
+    code = f.product(x, w)
+    code += isa.block(*isa.load_constant(10, OUTPUT), isa.addi(17, 0, 512))
+    code += isa.tstore(10, cube=True, cols=f.WIDTH) + isa.finish()
+    expected = multiply(fp8_operands(a), fp8_operands(b), k=f.WIDTH, n=f.WIDTH)
+    return code, data, fp32(expected)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=BUILD / "bin/wse-native-matmul")
-    parser.add_argument("--output", type=Path, default=BUILD / "native-matmul")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--fp8", action="store_true", help="first 16x128x128 E4M3 product"
+    )
     args = parser.parse_args()
-    folder = args.output
+    folder = args.output or BUILD / (
+        "native-matmul-fp8" if args.fp8 else "native-matmul"
+    )
     folder.mkdir(parents=True, exist_ok=True)
     code, data, result = (
         folder / name for name in ("code.bin", "inputs.bin", "result.bin")
     )
     result.unlink(missing_ok=True)
-    operands = inputs()
-    expected = reference(operands)
-    code.write_bytes(program())
-    data.write_bytes(operands.ljust(OUTPUT + TILE - X, b"\xa5"))
+    if args.fp8:
+        kernel, operands, expected = fp8_case()
+    else:
+        operands = inputs()
+        kernel, expected = program(), reference(operands)
+    code.write_bytes(kernel)
+    data.write_bytes(operands.ljust(OUTPUT + len(expected) - X, b"\xa5"))
     (folder / "expected.bin").write_bytes(expected)
     run(
-        [args.runner, code, data, result],
+        [args.runner, code, data, result] + (["--fp8"] if args.fp8 else []),
         env=dict(environ, GFSIM_CORE_BOOT="baremetal", GFSIM_CORE_PMU_REPORT="0"),
         check=True,
         timeout=60,
     )
     actual = result.read_bytes()
-    if len(actual) != TILE:
-        raise SystemExit(f"Expected a {TILE} B result, got {len(actual)} B")
-    wrong = [i for i in range(TILE) if expected[i] != actual[i]]
+    count = len(expected) // 4
+    if len(actual) != len(expected):
+        raise SystemExit(f"Expected a {len(expected)} B result, got {len(actual)} B")
+    wrong = [i for i in range(len(expected)) if expected[i] != actual[i]]
     if wrong:
         mismatches = len({i // 4 for i in wrong})
         first = wrong[0]
-        row, col = divmod(first // 4, 16)
+        row, col = divmod(first // 4, count // 16)
         (got,) = unpack_from("<f", actual, first & ~3)
         (want,) = unpack_from("<f", expected, first & ~3)
         raise SystemExit(
-            f"FAIL {mismatches}/256 FP32 outputs, first differing byte at {OUTPUT+first:#x}, "
+            f"FAIL {mismatches}/{count} FP32 outputs, first differing byte at {OUTPUT + first:#x}, "
             f"product[{row},{col}] got {got}, expected {want}"
         )
-    print("PASS all 256 FP32 outputs match X @ W_up")
+    print(f"PASS all {count} FP32 outputs match X @ W_up")
 
 
 if __name__ == "__main__":

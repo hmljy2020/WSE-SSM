@@ -311,3 +311,111 @@ def mla(data, received, result, rotations=6):
                 for band in outputs
                 for value in band[r * (len(band) // 16) : (r + 1) * (len(band) // 16)]
             )
+
+
+def e4m3_units(code):
+    """Decode a finite E4M3 byte in units of 1/512, including subnormals."""
+    if (code & 0x7F) == 0x7F:
+        raise ValueError("NaN in FP8 FFN input")
+    exponent, mantissa = divmod(code & 0x7F, 8)
+    units = (8 + mantissa) << (exponent - 1) if exponent else mantissa
+    return -units if code & 128 else units
+
+
+def fp8_operands(raw):
+    # The fixture uses exact multiples of 1/8, so the projection can use integers.
+    decoded = [e4m3_units(v) for v in raw]
+    if any(abs(v) > 512 or v % 64 for v in decoded):
+        raise ValueError("unexpected FP8 input outside the fixture grid")
+    return [v // 64 for v in decoded]
+
+
+def ffn_fp8(data, received, result):
+    from asm import ffn_fp8 as f
+
+    def region(address, panel=0):
+        start = address - SRC + panel * f.TILE
+        return slice(start, start + f.TILE)
+
+    def weights(image, base, panel):
+        start = base - SRC + panel * f.WEIGHT
+        return fp8_operands(image[start : start + f.WEIGHT])
+
+    # Check actual transfers independently of arithmetic on the sending core.
+    for child in range(1, f.NODES):
+        west = child % f.COLS != 0
+        parent = child - (1 if west else f.COLS)
+        inbox = f.EAST if west else f.SOUTH
+        for p in range(f.PANELS):
+            if (
+                received[child][region(f.TOTAL, p)]
+                != received[parent][region(inbox, p)]
+            ):
+                raise AssertionError(f"FP8 FFN transfer {child} -> {parent}, panel {p}")
+    print(f"FP8 FFN: {(f.NODES - 1) * f.PANELS} inboxes match source SRAM", flush=True)
+
+    x = data[0][: f.UP - SRC]
+    inputs = [fp8_operands(x[i : i + f.ACT]) for i in range(0, len(x), f.ACT)]
+    expected = list(map(bytearray, data))
+    # Round ReLU to the nearest nonnegative E4M3 value, ties to even.
+    levels = [e4m3_units(v) for v in range(127)]
+
+    def activate(value):
+        target = max(0, value) * 8  # 1/64 -> 1/512
+        return min(range(127), key=lambda v: (abs(levels[v] - target), v & 1))
+
+    hidden = []
+    for node, image in enumerate(data):
+        if image[: len(x)] != x:
+            raise AssertionError(f"FP8 FFN input differs on core {node}")
+        parts = [
+            multiply(a, weights(image, f.UP, p), k=f.WIDTH, n=f.WIDTH)
+            for p, a in enumerate(inputs)
+        ]
+        codes = bytes(activate(sum(col)) for col in zip(*parts, strict=True))
+        start = f.HIDDEN - SRC
+        expected[node][start : start + f.ACT] = codes
+        # ReLU inputs are multiples of 1/64. E4M3 rounding preserves this grid.
+        hidden.append([levels[v] // 8 for v in codes])
+
+    # Every down-projection term is a multiple of 1/512. Check that even
+    # the sum of absolute magnitudes fits in the FP32 significand.
+    for row in range(16):
+        bound = 8 * sum(sum(h[row * f.WIDTH : (row + 1) * f.WIDTH]) for h in hidden)
+        if bound >= 1 << 24:
+            raise AssertionError("FP8 fixture exceeds exact FP32 sum bound")
+
+    wrong = 0
+    outputs = []
+    for p in range(f.PANELS):
+        partials = [
+            multiply(h, weights(image, f.DOWN, p), k=f.WIDTH, n=f.WIDTH)
+            for h, image in zip(hidden, data, strict=True)
+        ]
+        # Direct sum over all hidden shards, independent of the tree.
+        total = fp32(list(map(sum, zip(*partials, strict=True))), 512)
+        actual = received[0][region(f.TOTAL, p)]
+        wrong += sum(actual[i : i + 4] != total[i : i + 4] for i in range(0, f.TILE, 4))
+        outputs.append(actual)
+        for node in reversed(range(f.NODES)):
+            for inbox in f.children(node):
+                child = node + (1 if inbox == f.EAST else f.COLS)
+                expected[node][region(inbox, p)] = fp32(partials[child], 512)
+                partials[node] = [
+                    a + b for a, b in zip(partials[node], partials[child], strict=True)
+                ]
+            expected[node][region(f.TOTAL, p)] = fp32(partials[node], 512)
+        if expected[0][region(f.TOTAL, p)] != total:
+            raise AssertionError("FFN reduction tree does not cover all shards")
+
+    print(f"FP8 FFN: {wrong}/{f.ACT * f.PANELS} FP32 outputs differ", flush=True)
+    for node, image in enumerate(expected):
+        compare(node, received[node], image)
+    with result.open("w", newline="") as out:
+        csv = writer(out, lineterminator="\n")
+        for row in range(16):
+            csv.writerow(
+                v
+                for panel in outputs
+                for v in unpack_from(f"<{f.WIDTH}f", panel, row * f.WIDTH * 4)
+            )

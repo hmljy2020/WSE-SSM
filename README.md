@@ -40,36 +40,40 @@ python3 scripts/test.py --help
 
 [运行脚本](scripts/test.py)自动生成逐核 ELF，支持往返、四 PE 交换、FFN、Ring、KV 和 MLA。用 `-j` 设置宿主线程数，`--check-serial` 会额外以单线程反转同沿时钟的求值次序，比较逐核 SRAM、统计和 NoC 日志。
 
-## 最新结果 · 5×8 Mesh 上的 40 核 FFN
+## 最新结果 · 5×8 Mesh 上的大型 FP8 FFN
 
 ```bash
-python3 scripts/test.py --ffn --mesh-5x8 -j20
+python3 scripts/test.py --ffn-fp8 -j20
 ```
 
-[FFN 程序](scripts/asm/ffn.py)以 FP32 计算 `Y = ReLU(X × W_up) × W_down`。输入为 16 个 token，特征维度为 `16 → 640 → 16`。每核负责 16 个隐藏通道，先完成两次局部矩阵乘和中间的 ReLU，再沿行归约 7 轮、沿列归约 4 轮。每轮每核发送 1 KiB，最后每个核都应得到完整的 16×16 输出。
+[这个两层 ReLU FFN](scripts/asm/ffn_fp8.py)处理 16 个 token，维度为 **1280 → 5120 → 1280**。两层共有 13,107,200 个权重，矩阵乘共执行 209,715,200 次乘加。输入和权重由固定种子生成，使用单位缩放的 FP8 E4M3。
 
-**通信数据一致，数值校验失败。** 这次运行使用提交 [ba374f7](https://github.com/hmljy2020/WSE-SSM/commit/ba374f7966ffd88dbf090799921db3c1df210227)，每核启用 1 个 PE，H/V 入口延迟为 2 个 Core 周期。
+- 上投影时，每核持有相同的 `X[16,1280]` 和独立的 128 个隐藏通道。沿 K 维分 10 块做 FP8 矩阵乘，在核内用 FP32 累加，然后执行 ReLU 和 TCVT，将激活转回 E4M3。
+- 下投影时，每核用 FP8 激活和权重计算 10 个 `[16,128]` 输出分块。各核合并收到的部分和，非根核用 `WriteNotify` 推送一个 8 KiB 的 FP32 分块，同时可加载下一块。
+- 归约沿相邻节点进行。各行向西逐跳累加，第 0 列向北累加。核 0 保存完整的 `[16,1280]` FP32 输出。
+
+**通信校验通过，数值校验失败。** 每核启用 1 个 PE，Core 为 1.65 GHz，NoC 为 2 GHz，H/V 入口延迟为 2 个 Core 周期。
 
 | 指标 | 实测结果 |
 | --- | --- |
-| 全网仿真时间 | 2951 个 Core 周期，3576 个 NoC 周期，约 1.788 µs |
-| 全网 Tile 操作 | Cube 80 次，Vector 480 次，TLSU 1600 次 |
-| 跨核传输 | 440 次 WriteNotify，440 次 Arrival，有效载荷共 440 KiB |
-| 收件区逐字节比对 | 440 / 440 均与对应发送端的 SRAM 数据一致 |
-| 最终输出 | 40 核输出彼此一致，但每份输出的 256 个 FP32 元素均与数学参考不符 |
+| 全网仿真时间 | 15,772 个 Core 周期，19,117 个 NoC 周期，约 9.558 µs |
+| 全网 Tile 操作 | Cube 800 次，Vector 830 次，TLSU 2430 次 |
+| 跨核传输 | 390 个描述符，3120 个 1 KiB 分片，390 次 Arrival |
+| 收件区逐字节比对 | 390 / 390 均与对应发送端的 SRAM 数据一致 |
+| 核 0 最终输出 | 20,480 / 20,480 个 FP32 元素与独立参考不符 |
 
-![核 0 的 FFN 泳道图，左侧两次矩阵乘，随后是 7 轮行归约和 4 轮列归约](docs/ffn-40.svg)
+![FP8 FFN 泳道图，核 38 的计算与通信，以及核 39 至核 0 归约路径上各跳的传输窗口](docs/ffn-40.svg)
 
-核 0 的两次 Cube 计算都在归约开始前结束。图中 Send 和 Receive 标出各自数据包从注入到离开 Mesh 的时间，Wait 从 CU 接收等待命令计到事件唤醒。11 轮 Wait 合计 849 个 Core 周期。
+核 38 的前 9 次发送都与下一块的 TLOAD 重叠，浅绿色标出了这些区间。发送与 Cube 执行没有重叠，10 次接收中有 4 次与 Cube 执行重叠。图中每个收发窗口从首个分片注入 Mesh 计到最后一个分片离开 Mesh。下半部分沿核 39 到核 0 的路径展示 10 个分块如何逐跳传递。
 
-[独立参考校验](scripts/reference.py)在核 0 的首个矩阵乘结果中发现差异，首个不符字节位于 `0x21002`。该偏差可在[独立 SSM 时序核上复现](docs/issues/matmul.md)。脚本保留非零退出码，只有全量校验通过才写出 `output.csv`。
+[独立参考](scripts/reference.py)按 E4M3 舍入规则计算激活，再核对输出和逐核 SRAM。上投影首个分块的矩阵乘偏差可在[独立 SSM 时序核](docs/issues/matmul.md#单核-fp8-ffn-复现)上复现。数值校验失败时，脚本返回非零退出码，并保留轨迹，不生成 `output.csv`。
 
-### 查看本次运行的轨迹
+### 查看运行轨迹
 
-默认结果目录为 `build/results/latency-2/ffn-40/`。直接打开 `swimlanes.html` 查看通信泳道，或将 `swimlanes.json` 导入 Perfetto。`summary.json` 保存仿真统计，`core_*_pmu.log`、`noc.log` 和 `ram*.bin` 分别保存核计数器、通信事件和逐核 SRAM 数据段。
+默认结果目录为 `build/results/latency-2/ffn-fp8-40/`。直接打开 `swimlanes.html` 查看通信泳道，或将 `swimlanes.json` 导入 Perfetto。`summary.json` 保存仿真统计，`core_*_pmu.log`、`noc.log` 和 `ram*.bin` 分别保存核计数器、通信事件和逐核 SRAM 数据段。
 
-上图使用了额外采集的 gfsim 核内轨迹。采集前后，仿真统计、NoC 日志和 40 份 SRAM 数据逐字节一致。如果已有配套的 `core0.json` 至 `core39.json`，可以用以下命令重新生成包含核内执行单元的泳道图。
+上图额外采集了 gfsim 核内轨迹。采集前后，仿真统计、NoC 日志和 40 份 SRAM 数据逐字节一致。如果已有配套的 `core0.json` 至 `core39.json`，可重新生成包含核内执行单元的泳道图。
 
 ```bash
-python3 scripts/swimlanes.py build/results/latency-2/ffn-40 --core-traces /path/to/core-traces
+python3 scripts/swimlanes.py build/results/latency-2/ffn-fp8-40 --core-traces /path/to/core-traces
 ```
