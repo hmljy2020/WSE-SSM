@@ -48,7 +48,7 @@ void test(uint64_t coreHz) {
   Clock clock(cfg);
   Port a(0, 2, cfg, clock), b(1, 2, cfg, clock);
   SocEndpoint bus[] = {SocEndpoint(a), SocEndpoint(b)};
-  Fabric fabric({&a, &b});
+  Fabric fabric({&a, &b}, std::cout);
 
   // Like the simulator, do core work before NoC work at coincident edges.
   auto nextCore = [&] {

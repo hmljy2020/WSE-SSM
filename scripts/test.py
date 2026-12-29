@@ -54,10 +54,11 @@ def run_host(args, paths, folder, size, four_pe, jobs):
             GFSIM_CORE_CHECK_PHASE="1",
             GFSIM_CORE_CHECK_PHASE_STRICT="1",
         )
-        (folder / "summary.json").unlink(missing_ok=True)
         for i in range(count):
             (folder / f"core_{i}_pmu.log").unlink(missing_ok=True)
     folder.mkdir(parents=True, exist_ok=True)
+    for name in ("summary.json", "host.json"):
+        (folder / name).unlink(missing_ok=True)
     dumps = [folder / f"ram{i}.bin" for i in range(count)]
     for path in dumps:
         path.unlink(missing_ok=True)
@@ -66,6 +67,8 @@ def run_host(args, paths, folder, size, four_pe, jobs):
         run(
             [
                 *host_command(args, four_pe, jobs),
+                "--trace",
+                folder / "noc.log",
                 *paths,
                 str(SRC),
                 str(size),
@@ -79,15 +82,6 @@ def run_host(args, paths, folder, size, four_pe, jobs):
         elapsed = perf_counter() - start
     print(f"{folder.name} simulator wall time: {elapsed:.2f} s", flush=True)
     return [path.read_bytes() for path in dumps], elapsed
-
-
-def network_events(folder):
-    # The order in which simultaneous PMU reports are printed is host-specific.
-    return [
-        line
-        for line in (folder / "events.log").read_text().splitlines()
-        if line[:1].isdigit() or line.startswith("ticks=")
-    ]
 
 
 def simulate(
@@ -108,7 +102,15 @@ def simulate(
     def execute(folder, jobs):
         dumps, elapsed = run_host(args, paths, folder, len(data[0]), four_pe, jobs)
         stats = check_metrics(
-            folder, count, args.latency, tiles, payload or tiles * TILE, ops, four_pe
+            folder,
+            count,
+            args.latency,
+            tiles,
+            payload or tiles * TILE,
+            ops,
+            four_pe,
+            jobs,
+            elapsed,
         )
         return dumps, stats, elapsed
 
@@ -119,7 +121,10 @@ def simulate(
         reference, counters, baseline = execute(serial, 1)
         for i in range(count):
             compare(i, received[i], reference[i])
-        if stats != counters or network_events(folder) != network_events(serial):
+        if (
+            stats != counters
+            or (folder / "noc.log").read_bytes() != (serial / "noc.log").read_bytes()
+        ):
             raise AssertionError(f"{case}: counters or NoC events differ from serial")
         print(
             f"PASS {case} matches serial, speedup {baseline / elapsed:.2f}x", flush=True
@@ -159,15 +164,6 @@ def check_regressions(args):
         compare(node, actual, expected)
     print("PASS scalar store visibility, 8x128 TADD and 16x8 and 2x2 N8 products")
 
-    _, received = simulate(
-        args, "regression-pe", 2, 0, (0, 0, 0), four_pe=True, shared_image=True
-    )
-    # Known input words are independent of the RW offset in the ELF header.
-    words = pack("<4I", 10 + 1, 20 + 410, 30 + 410, 40 + 410)
-    for node, actual in enumerate(received):
-        compare(node, actual, words)
-    print("PASS multi-page ELF and staggered four-PE completion")
-
     image = ROOT / "workloads/regression-failure/core0.elf"
     for jobs in [args.jobs, 1] if args.check_serial else [args.jobs]:
         result = run(
@@ -184,6 +180,15 @@ def check_regressions(args):
             )
     print("PASS PE0 failure reported")
 
+    _, received = simulate(
+        args, "regression-pe", 2, 0, (0, 0, 0), four_pe=True, shared_image=True
+    )
+    # Known input words are independent of the RW offset in the ELF header.
+    words = pack("<4I", 10 + 1, 20 + 410, 30 + 410, 40 + 410)
+    for node, actual in enumerate(received):
+        compare(node, actual, words)
+    print("PASS multi-page ELF and staggered four-PE completion")
+
 
 def check_roundtrip(args, length):
     data, received = simulate(args, f"roundtrip-{length}", 2, 2, (0, 0, 0), length + 4)
@@ -198,10 +203,15 @@ def check_roundtrip(args, length):
 
 
 def check_exchange(args):
-    count = args.exchange
+    count = 2 if args.warm_inbox else args.exchange
     args.mesh_5x8 = count == 40
     data, received = simulate(
-        args, f"exchange-{count}", count, 4 * count, (0, 0, 16), four_pe=True
+        args,
+        "warm-inbox" if args.warm_inbox else f"exchange-{count}",
+        count,
+        4 * count,
+        (0, 0, 24 if args.warm_inbox else 16),
+        four_pe=True,
     )
     for i, ram in enumerate(received):
         expected = bytearray(data[i])
@@ -364,8 +374,12 @@ def check_kv(args):
     # Check the root against the sum of all K shards independent of the tree.
     total = fp32(list(map(sum, zip(*partials, strict=True))))
     partial, left, right, output = (offset * TILE for offset in (264, 280, 296, 312))
-    if received[0][output : output + len(total)] != total:
-        raise AssertionError("wrong 8x512 KV projection at root")
+    actual = received[0][output : output + len(total)]
+    if actual != total:
+        wrong = sum(
+            actual[i : i + 4] != total[i : i + 4] for i in range(0, len(total), 4)
+        )
+        raise AssertionError(f"KV projection at root: {wrong}/4096 FP32 outputs differ")
     subtrees = {}
     for i in reversed(range(count)):
         expected = bytearray(data[i])
@@ -412,6 +426,11 @@ if __name__ == "__main__":
     )
     parser.add_argument("--mesh-5x8", action="store_true", help="use the 40-core mesh")
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument(
+        "--warm-inbox",
+        action="store_true",
+        help="probe timing reads of a previously loaded inbox",
+    )
     workload.add_argument("--exchange", type=int, choices=(2, 9, 40))
     workload.add_argument(
         "--roundtrip", action="store_true", help="run just the two round trips"
@@ -438,7 +457,9 @@ if __name__ == "__main__":
     elif args.timing:
         args.latency = 2
     args.output = OUT / f"timing-{args.latency}" if args.timing else OUT
-    if args.exchange:
+    if args.warm_inbox and not args.timing:
+        parser.error("--warm-inbox requires --timing")
+    if args.exchange or args.warm_inbox:
         check_exchange(args)
         raise SystemExit(0)
     if args.roundtrip:

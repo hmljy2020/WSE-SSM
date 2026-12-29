@@ -7,11 +7,12 @@
 #include <string_view>
 #include <sys/resource.h>
 
-static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg) {
+static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg,
+                     std::ostream &trace) {
   std::vector<Port *> ports;
   for (auto &node : nodes)
     ports.push_back(&node.port);
-  Fabric mesh(ports);
+  Fabric mesh(ports, trace);
   CorePool pool(nodes, std::min<unsigned>(cfg.jobs, nodes.size()));
   auto start = std::chrono::steady_clock::now();
   while (clock.cores < cfg.limit) {
@@ -73,6 +74,7 @@ static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg) {
 
 int main(int argc, char **argv) try {
   Config cfg;
+  std::ofstream trace;
   unsigned count = 0;
   int i = 1;
   while (i < argc && std::string_view(argv[i]).starts_with("--")) {
@@ -88,10 +90,16 @@ int main(int argc, char **argv) try {
       continue;
     }
     require(i < argc, "option missing argument");
+    if (opt == "--trace") {
+      trace.open(argv[i++]);
+      require(bool(trace), "cannot open NoC trace");
+      continue;
+    }
     std::string_view val = argv[i++];
     auto parse = [&](auto &n, bool allowZero = false) {
       auto result = std::from_chars(val.data(), val.data() + val.size(), n);
-      require(result.ec == std::errc() && result.ptr == val.end() && n,
+      require(result.ec == std::errc() && result.ptr == val.end() &&
+                  (allowZero || n),
               "invalid integer option");
     };
     if (opt == "--core-hz")
@@ -140,7 +148,11 @@ int main(int argc, char **argv) try {
   std::deque<Node> nodes;
   for (unsigned j = 0; j < count; ++j)
     nodes.emplace_back(j, count, cfg, clock, argv[i++]);
-  simulate(nodes, clock, cfg);
+  simulate(nodes, clock, cfg, trace.is_open() ? trace : std::cout);
+  if (trace.is_open()) {
+    trace.close();
+    require(bool(trace), "NoC trace write failed");
+  }
   if (n > count) {
     auto addr = std::stoull(argv[i], nullptr, 0),
          size = std::stoull(argv[i + 1], nullptr, 0);

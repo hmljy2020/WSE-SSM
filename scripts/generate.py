@@ -24,6 +24,7 @@ def suite(backend):
 def cases():
     yield from suite(Mmio)
     yield from regression.cases()
+    yield "timing/warm-inbox", exchange.images(2, Service, warm=True)
     for name, images in suite(Service):
         yield "timing/" + name, images
 

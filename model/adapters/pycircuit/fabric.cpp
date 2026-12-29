@@ -191,7 +191,8 @@ struct Fabric::Model {
 };
 unsigned Fabric::capacity() { return Capacity; }
 unsigned Fabric::columns() { return Columns; }
-Fabric::Fabric(const std::vector<Port *> &ports) : model(new Model(ports)) {}
+Fabric::Fabric(const std::vector<Port *> &ports, std::ostream &output)
+    : model(new Model(ports)), trace(output) {}
 Fabric::~Fabric() = default;
 bool Fabric::drained() const {
   return sent == received &&
@@ -232,8 +233,8 @@ void Fabric::step() {
         p.completion = Completion{result};
         p.completionDue = p.toCore();
         p.cmd.reset();
-        std::cout << time << " node=" << i << " complete=" << op
-                  << " result=" << result << '\n';
+        trace << time << " node=" << i << " complete=" << op
+              << " result=" << result << '\n';
       }
     }
     if (service) {
@@ -252,8 +253,8 @@ void Fabric::step() {
         if (n == t.length.value())
           ++received;
         delivered += n;
-        std::cout << time << " node=" << i << " write=" << dst << " bytes=" << n
-                  << '\n';
+        trace << time << " node=" << i << " write=" << dst << " bytes=" << n
+              << '\n';
       }
     }
   });

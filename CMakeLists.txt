@@ -64,3 +64,6 @@ add_test(NAME exchange COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_D
 add_test(NAME native COMMAND ${CMAKE_CTEST_COMMAND} --test-dir "${out}/ssm"
     --output-on-failure --no-tests=error -R "^(gfsim_core_(boot|wrapper)|gfrun_core_hosted)$")
 set_tests_properties(roundtrip functional timing exchange PROPERTIES ENVIRONMENT "WSE_BUILD=${out}")
+add_test(NAME direct_boot COMMAND "${out}/bin/wse-ssm-timing" --nodes 1 --four-pe
+    "${ssm}/common_inc/superscalarNpuSim/testdata/matmul_fp8_directboot.elf")
+set_tests_properties(direct_boot PROPERTIES ENVIRONMENT "GFSIM_CORE_PMU_REPORT=0")

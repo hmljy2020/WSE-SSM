@@ -53,7 +53,7 @@ def setc_ne(lhs, rhs):
 
 
 def finish(*tail, status=0x5555):
-    # The issuing PE stops at the end of this block.
+    # Test finisher stops the entire core. Synchronize all PEs first.
     return block(*load_constant(6, FINISH), *load_constant(4, status), swi(4, 6), *tail)
 
 

@@ -26,7 +26,7 @@ INBOX = OUTBOX + 4096
 OUTPUT = INBOX + 4096
 
 
-def images(count, backend):
+def images(count, backend, warm=False):
     code = thread_id(14)
     code += block(
         *load_constant(6, backend.base),
@@ -38,6 +38,11 @@ def images(count, backend):
         *per_pe(11, OUTPUT, 10),
         addi(17, 0, 64)
     )
+    if warm:
+        # Complete a real read before either peer may overwrite the inbox.
+        code += block(*per_pe(12, OUTPUT + 4096, 10))
+        code += tload(10, four_pe=True) + tstore(12, four_pe=True)
+        code += backend.command(BSP, slot=1)
     code += tload(8, four_pe=True) + tstore(9, four_pe=True) + rendezvous(32)
     commands = backend.command(SUBSCRIBE, counter=1, target=4, spr=2)
     for i in range(4):
@@ -63,5 +68,8 @@ def images(count, backend):
     for i in range(count):
         data = pack("<I", (i + 1) % count).ljust(4096, b"\0")
         data += pack("<1024f", *(i * 1024 + j for j in range(1024)))
-        result.append(elf(code, data + b"\xa5" * (3 * 4096 + 128)))
+        data += b"\xa5" * (2 * 4096)
+        if warm:
+            data += b"\x5a" * 4096
+        result.append(elf(code, data + b"\xa5" * (4096 + 128)))
     return result
