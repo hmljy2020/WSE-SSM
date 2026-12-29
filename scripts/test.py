@@ -33,12 +33,20 @@ def initial_data(path):
 
 def host_command(args, four_pe, jobs):
     executable = "wse-ssm-5x8" if args.mesh_5x8 else "wse-ssm"
+    if args.split:
+        executable = "wse-split-" + ("5x8" if args.mesh_5x8 else "3x3")
     options = ["--four-pe"] if four_pe else []
     if jobs is not None:
         options += ["--jobs", str(jobs)]
     if args.timing:
         executable += "-timing"
-        options += ["--service", "--latency", str(args.latency)]
+        options += [
+            "--native" if args.native else "--service",
+            "--latency",
+            str(args.latency),
+        ]
+    if args.native:
+        return [OUT / "native/bin" / executable, *options]
     return [OUT / "bin" / executable, *options]
 
 
@@ -57,7 +65,7 @@ def run_host(args, paths, folder, size, four_pe, jobs):
         for i in range(count):
             (folder / f"core_{i}_pmu.log").unlink(missing_ok=True)
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("summary.json", "host.json"):
+    for name in ("summary.json", "host.json", "swimlanes.json", "swimlanes.html"):
         (folder / name).unlink(missing_ok=True)
     dumps = [folder / f"ram{i}.bin" for i in range(count)]
     for path in dumps:
@@ -67,6 +75,7 @@ def run_host(args, paths, folder, size, four_pe, jobs):
         run(
             [
                 *host_command(args, four_pe, jobs),
+                *(["--mesh-first"] if args.split and folder.name == "serial" else []),
                 "--trace",
                 folder / "noc.log",
                 *paths,
@@ -92,6 +101,29 @@ def simulate(
             "core*.elf"
         )
     )
+    if args.native:
+        from asm import exchange, ffn, kv, ring, roundtrip
+        from asm.native import Collective, Large, Native
+
+        if case.startswith("roundtrip-"):
+            images = roundtrip.images(int(case.split("-")[1]), Native)
+        elif case.startswith("exchange-") or case == "warm-inbox":
+            images = exchange.images(count, Collective, warm=case == "warm-inbox")
+        elif case.startswith("kv-"):
+            images = kv.images(count, Large if args.large else Collective)
+        elif case.startswith("ffn-"):
+            images = ffn.images(*((5, 8) if count == 40 else (3, 3)), Native)
+        elif case.startswith("ring-"):
+            images = ring.images(count, 19 if count == 40 else 4, Native)
+        else:
+            raise ValueError(case)
+        directory = args.output / case / "elf"
+        directory.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for i, image in enumerate(images):
+            path = directory / f"core{i:02}.elf"
+            path.write_bytes(image)
+            paths.append(path)
     if shared_image:
         (image,) = paths
         paths = [image] * count
@@ -112,6 +144,19 @@ def simulate(
             jobs,
             elapsed,
         )
+        if args.split:
+            from swimlanes import render
+
+            render(folder, stats)
+            expected = 39 if args.large else tiles
+            if stats["descriptors"] != expected:
+                raise AssertionError(
+                    f"expected {expected} DMA completions, got {stats['descriptors']}"
+                )
+            if stats["arrivals"] != expected:
+                raise AssertionError(
+                    f"expected {expected} Arrivals, got {stats['arrivals']}"
+                )
         return dumps, stats, elapsed
 
     folder = args.output / case
@@ -448,7 +493,24 @@ if __name__ == "__main__":
     parser.add_argument(
         "--latency", type=int, help="H/V latency in cycles for --timing (default 2)"
     )
+    parser.add_argument(
+        "--split", action="store_true", help="use single-clock DUTs and host CDC"
+    )
+    parser.add_argument(
+        "--native",
+        action="store_true",
+        help="experimental external instructions on split gfsim",
+    )
+    parser.add_argument(
+        "--large",
+        action="store_true",
+        help="one native descriptor per KV reduction edge",
+    )
     args = parser.parse_args()
+    if args.large and not (args.native and args.kv):
+        parser.error("--large requires --native --kv")
+    if args.native:
+        args.split = args.timing = True
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs requires a positive thread count")
     if args.latency is not None:
@@ -457,6 +519,19 @@ if __name__ == "__main__":
     elif args.timing:
         args.latency = 2
     args.output = OUT / f"timing-{args.latency}" if args.timing else OUT
+    if args.split:
+        args.output = (
+            OUT
+            / "split"
+            / ("timing-" + str(args.latency) if args.timing else "functional")
+        )
+    if args.native:
+        args.output = (
+            OUT
+            / "native"
+            / ("large" if args.large else "single")
+            / f"timing-{args.latency}"
+        )
     if args.warm_inbox and not args.timing:
         parser.error("--warm-inbox requires --timing")
     if args.exchange or args.warm_inbox:

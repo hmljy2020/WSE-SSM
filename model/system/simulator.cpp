@@ -23,8 +23,12 @@ static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg,
       for (auto &n : nodes)
         n.bus.collect();
     }
+#ifdef WSE_SPLIT
+    mesh.step();
+#else
     if (clock.nocEdge())
       mesh.step();
+#endif
     auto tick = clock.tick;
     clock.advance();
     if (!std::all_of(nodes.begin(), nodes.end(),
@@ -69,6 +73,9 @@ static void simulate(std::deque<Node> &nodes, Clock &clock, const Config &cfg,
               << " cmd=" << n.bus.reg[SocEndpoint::Cmd]
               << " outstanding=" << n.port.live.size() << '\n';
   }
+#ifdef WSE_SPLIT
+  mesh.diagnose(std::cerr);
+#endif
   throw std::runtime_error("cycle limit before cores and network drained");
 }
 
@@ -80,8 +87,20 @@ int main(int argc, char **argv) try {
   while (i < argc && std::string_view(argv[i]).starts_with("--")) {
     std::string_view opt = argv[i++];
 #ifdef WSE_TIMING
+#ifdef WSE_NATIVE
+    if (opt == "--native") {
+      cfg.native = true;
+      continue;
+    }
+#endif
     if (opt == "--service") {
       cfg.service = true;
+      continue;
+    }
+#endif
+#ifdef WSE_SPLIT
+    if (opt == "--mesh-first") {
+      cfg.meshFirst = true;
       continue;
     }
 #endif
@@ -116,6 +135,8 @@ int main(int argc, char **argv) try {
       parse(count);
     else if (opt == "--limit")
       parse(cfg.limit);
+    else if (opt == "--bridge-depth")
+      parse(cfg.bridgeDepth);
     else if (opt == "--depth")
       parse(cfg.depth);
     else if (opt == "--stages")
@@ -125,6 +146,7 @@ int main(int argc, char **argv) try {
     else
       throw std::runtime_error("unknown option: " + std::string(opt));
   }
+  require(!cfg.service || !cfg.native, "conflicting instruction interfaces");
   unsigned n = argc - i;
   if (!count)
     count = n == 2 || n == 5 ? 2 : Fabric::capacity();
@@ -161,8 +183,9 @@ int main(int argc, char **argv) try {
       std::ofstream stream(std::string(argv[i + 2]) +
                                std::to_string(node.port.id) + ".bin",
                            std::ios::binary);
-      stream.write(reinterpret_cast<const char *>(node.port.ram.get() + addr),
-                   size);
+      std::vector<char> bytes(size);
+      node.port.read(bytes.data(), addr, size);
+      stream.write(bytes.data(), size);
       stream.close();
       require(bool(stream), "dump failed");
     }

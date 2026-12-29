@@ -1,6 +1,7 @@
 """Each of four PEs copies a panel before and after a node-to-node exchange."""
 
 from struct import pack
+from .control import Register
 from .blockisa import (
     BSP,
     SEND,
@@ -12,7 +13,6 @@ from .blockisa import (
     elf,
     load_constant,
     lwi,
-    swi,
     thread_id,
     tload,
     tstore,
@@ -49,7 +49,7 @@ def images(count, backend, warm=False):
         commands += backend.command(
             SEND,
             lwi(4, 7),
-            swi(4, 6, 16),
+            peer=Register(4),
             src=OUTBOX + i * PANEL,
             dst=INBOX + i * PANEL,
             length=PANEL,

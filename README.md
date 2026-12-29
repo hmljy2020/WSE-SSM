@@ -1,6 +1,6 @@
 # WSE-SSM
 
-[接入架构图](docs/architecture.md) · [接口与时间语义](docs/protocol.md) · [验证记录](docs/validation.md) · [堆叠 SRAM 研究提案](docs/stacked-sram-latency-and-sl2.md)
+[接入架构图](docs/architecture.md) · [接口与时间语义](docs/protocol.md) · [双时钟架构与原生通信](docs/native-communication.md) · [验证记录](docs/validation.md) · [堆叠 SRAM 研究提案](docs/stacked-sram-latency-and-sl2.md)
 
 独立的多核联合仿真工程。每个节点运行一颗原生 SuperScalarModel 核，pyCircuit 生成路由器、链路、写回行控制、通知和 BSP。默认核频率 1.65 GHz，NoC 频率 2 GHz。可选 3×3 和 5×8 网格，节点支持 1 或 4 个硬件线程。
 
@@ -80,6 +80,34 @@ python3 scripts/test.py --timing --exchange 40 --jobs 20 --check-serial
 `--jobs` 只选择宿主仿真线程数。硬件线程数由负载选择，KV 与 exchange 都启用四 PE。串行对照会重跑相同 ELF，比较数据段快照、NoC 事件、周期及模型计数器。数值校验另外用独立参考计算检查。功能版的核步数只适合检查执行顺序。
 
 测试输出在 `build/<case>/` 或 `build/timing-<latency>/<case>/`。其中 `noc.log` 为独立网络事件流，`events.log` 保留 SSM 原始输出，`ram*.bin` 是各核数据段，`summary.json` 保存模型统计，`host.json` 记录墙钟时间及峰值内存。时序版还保存原生 PMU。统计文件在数值比较前写出，请以测试退出码判断成功。FFN 与 KV 只有在所有节点校验通过后才发布 `output.csv`。
+
+## 双时钟与原生通信
+
+默认构建同时提供基线和 `--split`。双时钟模式将 SSM、CU、BSP 和每核 100 MiB SRAM 放在 Core 域，Mesh 在 NoC 域。两侧均用单时钟 pyCircuit 顶层，host 模拟有界异步 FIFO。原生模式通过[独立 SSM 补丁](patches/ssm/README.md)接入实验性外部指令，使用 ROB 退休握手和按线程发射限制。补丁只应用于隔离构建。详见[原版 Endpoint 对照、接口与调度](docs/native-communication.md)。
+
+在上面的构建目录中启用原生模式后，可运行以下检查。
+
+```bash
+cmake -S . -B build -DWSE_CORE_INTERFACE=native
+cmake --build build
+ctest --test-dir build --output-on-failure
+python3 scripts/test.py --split --kv -j20 --check-serial
+python3 scripts/test.py --split --timing --exchange 40 -j20 --check-serial
+python3 scripts/test.py --native --exchange 40 -j20 --check-serial
+```
+
+`--native` 自动选择双时钟 gfsim 并生成实验 ELF。以下时序负载用于诊断，当前严格数值校验会返回非零。
+
+```bash
+python3 scripts/test.py --native --ffn --mesh-5x8 -j20
+python3 scripts/test.py --split --timing --kv -j20
+python3 scripts/test.py --native --kv -j20
+python3 scripts/test.py --native --kv --large -j20
+```
+
+双时钟结果在 `build/split/{functional,timing-2}/<case>/`，原生结果在 `build/native/{single,large}/timing-2/<case>/`。打开 `swimlanes.html` 可离线查看通信泳道，`swimlanes.json` 可导入 Perfetto。以大描述符为例，`python3 scripts/swimlanes.py build/native/large/timing-2/kv-40` 可直接从已有日志重新生成。图中区间含排队时间，空白处不表示核空闲。输出文件与测试状态的关系见[验证记录](docs/validation.md)。
+
+同一负载在双时钟 syscall 和原生模式下运行后，执行 `python3 scripts/compare_communication.py exchange-40` 可逐核比较 SRAM 数据段，并生成 `build/communication.html` 和 `build/communication.json`。可一次指定多个负载，KV 还需要大描述符结果。若存在旧版时序结果也会一并比较。
 
 ## 目录与升级
 

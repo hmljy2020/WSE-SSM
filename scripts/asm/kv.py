@@ -3,7 +3,7 @@
 from random import Random
 from struct import pack
 
-from .control import Mmio
+from .control import Mmio, Register
 from .blockisa import (
     ND_TO_N8,
     SEND,
@@ -65,7 +65,9 @@ def release(offset):
 def receive(children, backend):
     code = b""
     for child in range(children):
-        code += backend.command(SUBSCRIBE, counter=child + 1, target=16, spr=2)
+        code += backend.command(
+            SUBSCRIBE, counter=child + 1, target=1 if backend.large else 16, spr=2
+        )
         code += backend.command(WAIT, spr=2)
     if backend.lockstep:
         return code + release(ARRIVED)
@@ -84,21 +86,21 @@ def reduce_tiles(children):
 
 
 def send(source, backend):
-    # Send all four panels, in order, in sixteen 1 KiB WriteNotify commands.
+    # One 16 KiB descriptor or sixteen 1 KiB descriptors cover the same panels.
     code = block(
         lwi(4, 7),
-        swi(4, 6, 16),  # PEER
+        backend.peer(),  # PEER
         lwi(4, 7, 4),
-        swi(4, 6, 32),  # COUNTER
+        backend.counter(),  # COUNTER
         lwi(12, 7, 8),  # destination
         *load_constant(11, source),
         addi(4, 0, 1024),
-        swi(4, 6, 24),  # LENGTH
+        backend.length(),
         addi(13, 0, 0),
-        addi(18, 0, 16),
+        addi(18, 0, 1 if backend.large else 16),
     )
     loop = len(code)
-    code += backend.command(SEND, swi(11, 6), swi(12, 6, 8))
+    code += backend.command(SEND, src=Register(11), dst=Register(12))
     code += block(
         addi(11, 11, 1024),
         addi(12, 12, 1024),

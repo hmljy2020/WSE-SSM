@@ -3,7 +3,7 @@
 from random import Random
 from struct import pack
 
-from .control import Mmio
+from .control import Mmio, Register
 from .blockisa import (
     BSP,
     ND_TO_N8,
@@ -17,7 +17,6 @@ from .blockisa import (
     load_constant,
     lwi,
     setc_ne,
-    swi,
     tadd,
     tload,
     tmatmul,
@@ -38,7 +37,7 @@ def kernel(backend):
         *load_constant(6, backend.base),
         *load_constant(9, SRC),
         lwi(4, 9),
-        swi(4, 6, 16),  # PEER
+        backend.peer(),  # PEER
         lwi(14, 9, 4),
         addi(7, 0, 0),
         *load_constant(8, HISTORY),
@@ -51,8 +50,10 @@ def kernel(backend):
     code += tload(10) + tload(11, ND_TO_N8) + tmatmul() + tstore(8, cube=True)
 
     loop = len(code)
-    code += backend.command(SUBSCRIBE, addi(7, 7, 1), swi(7, 6, 40), counter=1, spr=2)
-    code += backend.command(SEND, swi(8, 6, 0), dst=INBOX, length=TILE, counter=1)
+    code += backend.command(
+        SUBSCRIBE, addi(7, 7, 1), target=Register(7), counter=1, spr=2
+    )
+    code += backend.command(SEND, src=Register(8), dst=INBOX, length=TILE, counter=1)
     code += backend.command(WAIT, spr=2)
     code += block(addi(8, 8, TILE))
     code += tload(13) + tload(12) + tadd() + tstore(8)

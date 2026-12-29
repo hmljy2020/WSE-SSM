@@ -25,6 +25,14 @@ def LocalFIFO():
     fifo = ac.queue[Tile](depth=2, ready_policy="local_occupancy")
 
     @ac.method
+    def space() -> ac.u1:
+        return fifo.ready
+
+    @ac.method
+    def present() -> ac.u1:
+        return fifo.valid
+
+    @ac.method
     def send(packet: Tile) -> None:
         fifo.push(packet)
 

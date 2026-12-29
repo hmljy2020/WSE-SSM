@@ -15,6 +15,20 @@ def reduce_bsp(terms):
     return f"combine({reduce_bsp(terms[:mid])}, {reduce_bsp(terms[mid:])})"
 
 
+def connections(rows, cols):
+    # Allocate each directed link once. Boundary ports get private idle links.
+    for i in range(rows * cols):
+        y, x = divmod(i, cols)
+        ports = []
+        for side, dx, dy in (("n", 0, -1), ("s", 0, 1), ("e", 1, 0), ("w", -1, 0)):
+            if 0 <= x + dx < cols and 0 <= y + dy < rows:
+                neighbor = i + dy * cols + dx
+            else:
+                neighbor = f"{side}{i}"
+            ports.extend([f"l{neighbor}_{i}", f"l{i}_{neighbor}"])
+        yield i, x, y, ports
+
+
 def generate(rows, cols):
     nodes = range(rows * cols)
     sources = [
@@ -34,19 +48,10 @@ def generate(rows, cols):
     sources.append(") -> tuple[")
     sources.extend("    Response, Beat," for _ in nodes)
     sources.append("]:")
-    # Allocate each directed link once. Boundary ports get private idle links.
     links = {}
     endpoints = []
     results = []
-    for i in nodes:
-        y, x = divmod(i, cols)
-        ports = []
-        for side, dx, dy in (("n", 0, -1), ("s", 0, 1), ("e", 1, 0), ("w", -1, 0)):
-            if 0 <= x + dx < cols and 0 <= y + dy < rows:
-                neighbor = i + dy * cols + dx
-            else:
-                neighbor = f"{side}{i}"
-            ports.extend([f"l{neighbor}_{i}", f"l{i}_{neighbor}"])
+    for i, x, y, ports in connections(rows, cols):
         links.update(dict.fromkeys(ports))
         results.extend([f"r{i}", f"w{i}"])
         endpoints.append(

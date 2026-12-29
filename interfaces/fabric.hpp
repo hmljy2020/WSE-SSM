@@ -13,6 +13,15 @@ struct Fabric {
   static unsigned columns();
   Fabric(const std::vector<Port *> &ports, std::ostream &output);
   ~Fabric();
+#ifdef WSE_SPLIT
+  void diagnose(std::ostream &out) const;
+#endif
   void step();
   bool drained() const;
+
+#ifdef WSE_SPLIT
+private:
+  void observeCore(unsigned node, bool hadCompletion);
+  void observeMesh(unsigned node);
+#endif
 };

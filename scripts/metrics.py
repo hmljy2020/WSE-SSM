@@ -92,11 +92,17 @@ def check_metrics(folder, count, latency, tiles, payload, ops, four_pe, jobs, el
                 cube_busy_pe_cycles=busy,
                 cube_overlap=busy > active,
             )
+    if "arrivals" in cores[0]:
+        summary["arrivals"] = sum(core["arrivals"] for core in cores)
+        summary["commands"] = sum(core["commands"] for core in cores)
+        summary["descriptors"] = sum(core["descriptors"] for core in cores)
     if latency is not None:
         ns_per_tick = 1e9 / (summary["core_period"] * summary["core_hz"])
-        summary.update(
-            latency_noc_cycles=latency, simulated_ns=summary["ticks"] * ns_per_tick
+        timing_key = (
+            "latency_core_cycles" if "arrivals" in summary else "latency_noc_cycles"
         )
+        summary[timing_key] = latency
+        summary["simulated_ns"] = summary["ticks"] * ns_per_tick
         for core in cores:
             core["ipc"] = core["insts"] / core["cycles"]
             if core["replies"]:

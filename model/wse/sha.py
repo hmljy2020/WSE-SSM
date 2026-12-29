@@ -18,17 +18,27 @@ class SubscribeRequest:
     slot: Subscription
 
 
+def no_bypass() -> SubscribeRequest:
+    # The queued CU calls notify and Subscribe in one serial rule. Only
+    # the baseline's independent rules require an explicit same-edge bypass.
+    return SubscribeRequest()
+
+
 @ac.module
 def SHA(sub: SubscribeRequest, ssa: SSA) -> ac.table[4, ac.u32]:
     counts: ac.table[4, ac.u32] = 0
     slots: ac.table[4, Subscription] = Subscription()
 
+    # A queued POST checks availability before reserving its SPR.
     @ac.method
-    def Subscribe() -> ac.u1:
-        c = sub.counter
+    def CanSubscribe(c: ac.u2) -> ac.u1:
+        return counts[c] >= slots[c].target
+
+    @ac.method
+    def Subscribe(c: ac.u2, slot: Subscription) -> ac.u1:
         assert counts[c] >= slots[c].target, "C armed"
-        slots[c] = sub.slot
-        return counts[c] >= sub.slot.target
+        slots[c] = slot
+        return counts[c] >= slot.target
 
     @ac.method
     def notify(c: ac.u2) -> None:

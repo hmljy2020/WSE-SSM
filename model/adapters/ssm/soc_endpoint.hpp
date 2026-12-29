@@ -5,7 +5,12 @@
 #include <cstring>
 #include <sstream>
 
+#ifdef WSE_NATIVE
+#include "channel.hpp"
+struct SocEndpoint final : soc_intf, CommandChannel {
+#else
 struct SocEndpoint final : soc_intf {
+#endif
   Port &p;
   Service service;
   static constexpr uint64_t MMIO = 0x10000000, FINISH = 0x10009000;
@@ -28,10 +33,18 @@ struct SocEndpoint final : soc_intf {
   unsigned finishes = 0;
   uint64_t mmioReads = 0, mmioWrites = 0;
 
+#ifdef WSE_NATIVE
+  explicit SocEndpoint(Port &port) : CommandChannel(port), p(port) {}
+#else
   explicit SocEndpoint(Port &port) : p(port) {}
+#endif
   void submit(uint32_t v) {
-    p.issue({v, reg[Src], reg[Dst], reg[Peer], reg[Length], reg[Counter],
-             reg[Target], reg[Spr], reg[Mask], reg[Slot]});
+    Command cmd{v,           reg[Src],     reg[Dst],    reg[Peer],
+                reg[Length], reg[Counter], reg[Target], reg[Spr],
+                reg[Mask],   reg[Slot]};
+    if (v == Send)
+      cmd.mode = ReplyMode::Transmit;
+    p.issue(cmd);
     reg[Busy] = 1;
   }
   void collect() {
@@ -39,8 +52,15 @@ struct SocEndpoint final : soc_intf {
       submit(reg[Cmd]);
   }
   void publish() {
-    if (!p.completion || p.clock.cores < p.completionDue)
+    if (p.cfg.native || !p.completion || p.clock.cores < p.completionDue)
       return;
+#ifdef WSE_SPLIT
+    // The synchronous device reply from the previous edge is now visible.
+    require(p.cmd && p.submitted && p.cmd->op == p.completion->op,
+            "unexpected doorbell response");
+    p.cmd.reset();
+    p.submitted = false;
+#endif
     reg[Result] = p.completion->result;
     reg[Busy] = 0;
     if (service.enabled())
@@ -54,7 +74,7 @@ struct SocEndpoint final : soc_intf {
   }
   bool pv_read(void *bytes, uint64_t addr, uint32_t n) override {
     if (addr < SRAM && n <= SRAM - addr)
-      std::memcpy(bytes, p.ram.get() + addr, n);
+      p.read(bytes, addr, n);
     else if (addr == FINISH && n == 4)
       std::memcpy(bytes, &finisher, n);
     else if (addr >= MMIO && addr <= MMIO + Slot * 8 && !(addr % 8) && n == 4) {
@@ -66,7 +86,7 @@ struct SocEndpoint final : soc_intf {
   }
   bool pv_write(const void *bytes, uint64_t addr, uint32_t n) override {
     if (addr < SRAM && n <= SRAM - addr) {
-      std::memcpy(p.ram.get() + addr, bytes, n);
+      p.write(bytes, addr, n);
       return true;
     }
     if (n != 4)
@@ -137,7 +157,7 @@ struct SocEndpoint final : soc_intf {
     }
     auto &l = p.hv[m.port_id];
     require(p.live.emplace(t.txn, t).second, "duplicate live transaction");
-    l.tx.push(p.toNoc() + p.cfg.latency - 1, t);
+    l.tx.push(p.requestEdge(), t);
     ++l.reserved;
     l.lastSend = p.clock.cores;
     return t.txn;
@@ -163,7 +183,7 @@ struct SocEndpoint final : soc_intf {
     m->addr = t.address;
     m->is_read = t.read;
     p.latencyTicks += p.clock.tick - t.issued;
-    l.rx.pop(p.toNoc());
+    l.rx.pop(p.responseCredit());
     --l.reserved;
     require(p.live.erase(m->txn_id) == 1, "duplicate reply");
     ++p.replies;

@@ -3,7 +3,7 @@
 from random import Random
 from struct import pack
 
-from .control import Mmio
+from .control import Mmio, Register
 from .blockisa import (
     BSP,
     ND_TO_N8,
@@ -17,7 +17,6 @@ from .blockisa import (
     load_constant,
     lwi,
     setc_ne,
-    swi,
     tadd,
     tload,
     tmatmul,
@@ -58,15 +57,17 @@ def kernel(backend):
     for offset in (0, 4):  # reduce each row, then each column
         code += block(
             lwi(4, 7, offset),
-            swi(4, 6, 16),  # PEER
+            backend.peer(),  # PEER
             lwi(12, 7, 8 + offset),
             addi(8, 10, 0),
         )
         loop = len(code)
         code += backend.command(
-            SUBSCRIBE, addi(11, 11, 1), swi(11, 6, 40), counter=1, spr=2
+            SUBSCRIBE, addi(11, 11, 1), target=Register(11), counter=1, spr=2
         )
-        code += backend.command(SEND, swi(10, 6), swi(9, 6, 8), length=TILE, counter=1)
+        code += backend.command(
+            SEND, src=Register(10), dst=Register(9), length=TILE, counter=1
+        )
         code += backend.command(WAIT, spr=2)
         code += block(addi(10, 10, TILE))
         code += tload(8) + tload(9) + tadd() + tstore(10)

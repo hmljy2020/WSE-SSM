@@ -76,7 +76,7 @@ def Endpoint(
         if (cmd.op == WRITE_NOTIFY) | (cmd.op == ROUTE):
             tx.send(cmd.tile)
         elif cmd.op == SUBSCRIBE:
-            already_ready = sha.Subscribe()
+            already_ready = sha.Subscribe(sub.counter, sub.slot)
             ssa.Reserve(cmd.spr, already_ready)
         elif (cmd.op == WAIT) | (cmd.op == WAIT_ANY):
             one: ac.u4 = 1

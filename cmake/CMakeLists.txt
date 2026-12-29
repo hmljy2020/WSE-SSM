@@ -36,3 +36,4 @@ add_executable(wse-native-matmul "${WSE_ROOT}/tests/native_matmul.cpp"
     "${CMAKE_SOURCE_DIR}/common_inc/tests/loopback/loopback_soc.cpp")
 target_include_directories(wse-native-matmul PRIVATE "${CMAKE_SOURCE_DIR}/common_inc/tests/loopback")
 target_link_libraries(wse-native-matmul PRIVATE gfsim_core)
+include(split.cmake)

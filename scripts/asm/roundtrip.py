@@ -31,7 +31,7 @@ def kernel(node, length, backend):
             SEND, src=SRC, dst=DST, peer=1, length=length, counter=1
         )
         code += backend.command(WAIT_ANY, mask=8)
-        code += block(lwi(4, 6, 72), *load_constant(7, REPLY), swi(4, 7, 4))
+        code += block(backend.result(), *load_constant(7, REPLY), swi(4, 7, 4))
     else:
         code += backend.command(SUBSCRIBE, counter=1, target=1, spr=2)
         code += backend.command(WAIT, spr=2)

@@ -30,5 +30,9 @@ def SSA():
         return reserved & ~(requested ^ completed)
 
     @ac.method
+    def Reserved() -> ac.u4:
+        return reserved
+
+    @ac.method
     def Consume(index: ac.u2) -> None:
         reserved = reserved & ~(one << index)

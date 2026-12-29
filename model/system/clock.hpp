@@ -12,9 +12,10 @@ inline void require(bool ok, const char *message) {
 struct Config {
   uint64_t coreHz = 1650000000, nocHz = 2000000000;
   uint64_t corePhase = 0, nocPhase = 0;
-  unsigned stages = 2, depth = 8, latency = 1, jobs = 1;
+  unsigned stages = 2, depth = 8, bridgeDepth = 4, latency = 1, jobs = 1;
   uint64_t limit = 100000;
-  bool fourPe = false, service = false;
+  bool meshFirst = false;
+  bool fourPe = false, service = false, native = false;
 };
 
 // The integer time base is lcm(coreHz,nocHz). Phase is measured in ticks.

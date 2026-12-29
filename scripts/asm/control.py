@@ -1,14 +1,39 @@
 """Guest command encodings for PV MMIO and the timing syscall service."""
 
+from dataclasses import dataclass
 from struct import pack
 
 from .blockisa import MMIO, addi, block, finish, load_constant, lwi, setc_ne, swi
+
+
+@dataclass(frozen=True)
+class Register:
+    """A field supplied by a running guest rather than an assembler constant."""
+
+    index: int
 
 
 class Mmio:
     base = MMIO
     finish = staticmethod(finish)
     lockstep = False
+    large = False
+
+    @staticmethod
+    def peer():
+        return swi(4, 6, 16)
+
+    @staticmethod
+    def counter():
+        return swi(4, 6, 32)
+
+    @staticmethod
+    def length():
+        return swi(4, 6, 24)
+
+    @staticmethod
+    def result():
+        return lwi(4, 6, 72)
 
     @staticmethod
     def submit():
@@ -29,8 +54,11 @@ class Mmio:
         )
         words = list(setup)
         for name, value in fields.items():
-            words.extend(load_constant(4, value))
-            words.append(swi(4, 6, offsets[name]))
+            if isinstance(value, Register):
+                words.append(swi(value.index, 6, offsets[name]))
+            else:
+                words.extend(load_constant(4, value))
+                words.append(swi(4, 6, offsets[name]))
         issue = block(*words, addi(4, 0, op), swi(4, 6, 56))
         return issue + cls.submit()
 

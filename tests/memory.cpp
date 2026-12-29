@@ -53,8 +53,12 @@ void test(uint64_t coreHz) {
   // Like the simulator, do core work before NoC work at coincident edges.
   auto nextCore = [&] {
     do {
+#ifdef WSE_SPLIT
+      fabric.step();
+#else
       if (clock.nocEdge())
         fabric.step();
+#endif
       clock.advance();
       require(clock.cores < 512, "H/V timeout");
     } while (!clock.coreEdge());
@@ -199,7 +203,10 @@ void test(uint64_t coreHz) {
     while (!bus[0].has_pop_req(reply))
       step();
     require(bus[0].recv_channel(&reply) == 7 && a.cmd, "early release");
-    b.issue({op == Wait ? Send : Bsp, 0, 0, 0, 4, 1, 0, 0, 0, 0});
+    Command cmd{op == Wait ? Send : Bsp, 0, 0, 0, 4, 1, 0, 0, 0, 0};
+    if (cmd.op == Send)
+      cmd.mode = ReplyMode::Transmit;
+    b.issue(cmd);
     while (!fabric.drained())
       step();
     if (op == Wait)

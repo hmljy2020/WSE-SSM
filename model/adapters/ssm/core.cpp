@@ -96,6 +96,14 @@ void Node::report() const {
             << " mmio_reads=" << bus.mmioReads
             << " mmio_writes=" << bus.mmioWrites
             << " finishers=" << bus.finishes << " sram_rows=" << port.rows
+#ifdef WSE_SPLIT
+            << " command_stalls=" << port.commandStalls
+            << " tx_full_cycles=" << port.txBlocked
+            << " rx_stalls=" << port.rxBlocked << " arrivals=" << port.arrivals
+            << " event_mask=" << port.events << " reserved_mask=" << port.armed
+            << " commands=" << port.commands
+            << " descriptors=" << port.descriptors
+#endif
             << " wait_ticks=" << port.waitTicks
             << " bsp_ticks=" << port.bspTicks
             << " memory_ticks=" << port.latencyTicks
