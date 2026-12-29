@@ -1,0 +1,6 @@
+[submodule "external/pyCircuit"]
+	path = external/pyCircuit
+	url = https://github.com/PTO-ISA/pyCircuit.git
+[submodule "external/SuperScalarModel"]
+	path = external/SuperScalarModel
+	url = https://github.com/LinxISA/SuperScalarModel.git

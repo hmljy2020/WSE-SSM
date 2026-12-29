@@ -1,0 +1,160 @@
+"""Bare-metal BlockISA encodings for the WSE examples, assembled without a toolchain."""
+
+from struct import pack
+
+ENTRY = 0x1000
+MMIO = 0x10000000
+FINISH = 0x10009000
+SRC = 0x20000
+SUBSCRIBE, WAIT, WAIT_ANY, SEND, BSP = 6, 7, 8, 9, 12
+
+
+def addi(rd, rs, imm):
+    return (imm << 20) | (rs << 15) | (rd << 7) | 0x15
+
+
+def slli(rd, rs, imm):
+    return (imm << 20) | (rs << 15) | (rd << 7) | 0x7015
+
+
+def add(rd, lhs, rhs):
+    return (rhs << 20) | (lhs << 15) | (rd << 7) | 0x05
+
+
+def thread_id(rd):
+    # C.BSTART.SYS, SSRGET THREAD_ID (0x26), C.BSTOP.
+    return pack("<HIH", 0x0840, 0x0260003B | (rd << 7), 0)
+
+
+def lwi(rd, base, offset=0):
+    return ((offset // 4) << 20) | (base << 15) | (rd << 7) | 0x2019
+
+
+def swi(rs, base, offset=0):
+    return ((offset // 4) << 25) | (base << 20) | (rs << 15) | 0x2059
+
+
+def load_constant(rd, value):
+    lui = (value & ~4095) | (rd << 7) | 0x17
+    return [lui, addi(rd, rd, value & 4095)]
+
+
+def block(*words, branch=None):
+    # C.BSTART.STD FALL or BSTART.COND with a PC-relative halfword offset.
+    if branch is None:
+        header = pack("<H", 0x0800)
+    else:
+        header = pack("<I", ((branch // 2 & 0x1FFFFFF) << 7) | 0x21)
+    return header + pack(f"<{len(words) + 1}I", *words, 1)  # BSTOP
+
+
+def setc_ne(lhs, rhs):
+    return (rhs << 20) | (lhs << 15) | 0x1065
+
+
+def finish(*tail, status=0x5555):
+    # The issuing PE stops at the end of this block.
+    return block(*load_constant(6, FINISH), *load_constant(4, status), swi(4, 6), *tail)
+
+
+def elf(code, data):
+    # ELF64, ET_EXEC, machine 0xe9. RX instructions and RW local SRAM.
+    ident = b"\x7fELF\x02\x01\x01"
+    header = pack(
+        "<16sHHIQQQIHHHHHH", ident, 2, 0xE9, 1, ENTRY, 64, 0, 0, 64, 56, 2, 0, 0, 0
+    )
+    if ENTRY + len(code) > SRC:
+        raise ValueError("code overlaps the SRAM data segment")
+    page = 4096
+    data_offset = page + (len(code) + page - 1) // page * page
+    image = header
+    for flags, addr, offset, part in [
+        (5, ENTRY, page, code),
+        (6, SRC, data_offset, data),
+    ]:
+        image += pack(
+            "<IIQQQQQQ", 1, flags, offset, addr, addr, len(part), len(part), page
+        )
+    return (image.ljust(page, b"\0") + code).ljust(data_offset, b"\0") + data
+
+
+# B.IOR uses the byte stride in r17. The local FP32 A and result tiles
+# occupy one 16-row band even when fewer logical rows are valid.
+ND_TO_M16, ND_TO_N8, M16_TO_ND = 22, 23, 25
+
+
+def dim(index, extent):
+    return (extent << 20) | (index << 12) | 0x43
+
+
+def iot(binding, four_pe, capacity=0):
+    # B.IOT PE mode 1 selects PE0 and 7 selects all four threads.
+    # SizeCode 0 denotes a source-only operand, 1..10 encode 128 B..64 KiB.
+    mode = 7 if four_pe else 1
+    size_code = max(1, (capacity - 1).bit_length() - 6) if capacity else 0
+    return binding | (mode << 9) | (size_code << 15)
+
+
+def transfer(op, base, layout, binding, rows, cols):
+    return pack(
+        "<7I",
+        op,
+        0x01F01023 | (layout << 7),  # B.DATR
+        dim(0, cols),
+        dim(1, rows),
+        (17 << 20) | (base << 15) | 0x13,  # B.IOR [base, r17]
+        binding,
+        1,
+    )
+
+
+def tload(base, layout=ND_TO_M16, *, rows=16, cols=16, four_pe=False):
+    # Allocate whole 128-byte FP32 cells, including partial edge cells.
+    if layout == ND_TO_N8:
+        capacity = ((rows + 3) // 4) * ((cols + 7) // 8) * 128
+    elif layout == ND_TO_M16:
+        capacity = ((cols + 1) // 2) * 128
+    else:
+        capacity = rows * cols * 4
+    binding = iot(0x00086013, four_pe, capacity)  # -> T
+    return transfer(0x08011181, base, layout, binding, rows, cols)
+
+
+def tstore(base, *, cube=False, rows=16, cols=16, four_pe=False):
+    # Read the newest U (matrix) or T (vector) result.
+    binding = iot(0x01085013 if cube else 0x00085013, four_pe)
+    return transfer(0x08111181, base, M16_TO_ND, binding, rows, cols)
+
+
+def tmatmul(m=16, n=16, k=16, *, four_pe=False):
+    return pack(
+        "<8I",
+        0x08031181,  # TMATMUL.F32
+        0x00101023,  # B.DATR FP32
+        0x00002023,  # B.FPATR no conversion
+        dim(0, m),
+        dim(1, n),
+        dim(2, k),
+        iot(0x00184093, four_pe, 16 * n * 4),  # T#1, T#0 -> U
+        1,
+    )
+
+
+def tadd(cols=16, *, rows=16, four_pe=False):
+    # LB2 describes the physical pitch implied by SizeCode. M16 has at
+    # least two FP32 columns per 128-byte cell, even for one valid column.
+    physical_cols = 1 << max(1, (cols - 1).bit_length())
+    return pack(
+        "<6I",
+        0x08019181,  # TADD.F32
+        dim(0, cols),
+        dim(1, rows),
+        dim(2, physical_cols),
+        iot(0x00184013, four_pe, 16 * physical_cols * 4),  # T#1, T#0 -> T
+        1,
+    )
+
+
+def trelu():
+    # TRELU.F32 on the latest cube output, U#0 -> T.
+    return pack("<6I", 0x09719181, dim(0, 16), dim(1, 16), dim(2, 16), 0x010A5213, 1)
